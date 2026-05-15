@@ -81,11 +81,11 @@ public:
         // --- event-level checks (bits 1-15) ---
         missing_fem            = 1,  // not all expected FEMs present in event
         wrong_slot             = 2,  // a slot outside the expected set was seen
-        frame_sample_mismatch  = 3,  // frame# or sample# differs across FEMs
-        trig_event_mismatch    = 4,  // trigger# or event# differs across FEMs
+        trig_event_mismatch    = 3,  // trigger# or event# differs across FEMs
+        frame_sample_mismatch  = 4,  // frame# or sample# differs across FEMs
         missing_channels       = 5,  // a FEM did not deliver all its channels
         adc_count_mismatch     = 6,  // ADC word count != FEMHeader2 num_adc_words
-        // --- decoder/word-level checks (bits 16-31) ---
+        // --- decoder/word-level checks (bits 16-32) ---
         bad_header_tag         = 16, // FEM header high nibble != 0xF
         checksum_mismatch      = 17,
         dma_timeout            = 18,
@@ -196,7 +196,7 @@ private:
     // Helper: set the bit corresponding to `b` in error_bitword_. The
     // enumerator value is the 1-based bit position (so bit (b-1) is set).
     void SetErrorBit(EventErrorBit b) {
-        error_bitword_ |= (1u << (static_cast<uint32_t>(b) - 1u)); // set bit b-1 to 1 (b in [1,31])
+        error_bitword_ |= (1u << (static_cast<uint32_t>(b) - 1u)); // set bit b-1 to 1 (b in [1, 32])
     }
 
     // --- per-event check helpers (run at end of GetEvent) ---
@@ -204,6 +204,8 @@ private:
     // bit(s) in error_bitword_. Keeping them as small private methods makes
     // it easy to add new checks without touching the main GetEvent() loop.
     void CheckExpectedFems();
+    void CheckTrigAndEventNumber();
+    void CheckFrameAndSampleNumber();
 
 };
 

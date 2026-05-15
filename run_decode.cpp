@@ -25,16 +25,26 @@ int main() {
     const std::string filename = "/home/pgrams/data_for_yinrui/pGRAMS_bin_441_0.dat";
     events.OpenFile(filename);
     //events.GetNumEvents(5);
+    // Diagnostic dump for the first few events: show every per-FEM header
+    // value so we can see exactly which field disagrees across FEMs.
     for (size_t evt = 0; evt < 3; evt++) {
-        events.GetEvent(); // fills the event struct with an event from event start to event end markers (returns False when the last event is reached)
-        auto evt_struct = events.GetEventStruct();
-
-        // access the EventStruct members, print etc. e.g. to print the FEMs in the event
-        for (auto &slot : evt_struct.slot_number) std::cout << slot << ", ";
-        std::cout << " | err_bitword=0x" << std::hex << events.getErrorBitword() << std::dec;
+        if (!events.GetEvent()) break;
+        auto &es = events.GetEventStruct();
+        std::cout << "--- evt " << evt
+                  << " err_bitword=0x" << std::hex << events.getErrorBitword()
+                  << std::dec << " ---\n";
+        std::cout << "  slot          : ";
+        for (auto v : es.slot_number) std::cout << v << " ";
+        std::cout << "\n  event_number  : ";
+        for (auto v : es.event_number) std::cout << v << " ";
+        std::cout << "\n  event_frame#  : ";
+        for (auto v : es.event_frame_number) std::cout << v << " ";
+        std::cout << "\n  trig_frame#   : ";
+        for (auto v : es.trigger_frame_number) std::cout << v << " ";
+        std::cout << "\n  trig_sample   : ";
+        for (auto v : es.trigger_sample) std::cout << v << " ";
         std::cout << std::endl;
-
-     }
+    }
 
     // for (size_t i = 0; i < 10; i++) { std::cout << i << " "; events.GetEvent(); }
 

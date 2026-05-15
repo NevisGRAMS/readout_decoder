@@ -149,7 +149,11 @@ bool ProcessEvents::GetEvent() {
             // Run all per-event data-format checks here, BEFORE FillFemDict()
             // moves the per-FEM vectors into event_struct_. Each check sets
             // its own bit(s) in error_bitword_ on failure.
+            // Comment out an individual call below to skip that check
+            // (e.g. for timing measurements).
             CheckExpectedFems();
+            CheckTrigAndEventNumber();
+            CheckFrameAndSampleNumber();
             FillFemDict();
             event_number_++;
             return true;
@@ -373,6 +377,55 @@ void ProcessEvents::CheckExpectedFems() {
             SetErrorBit(EventErrorBit::wrong_slot);
             break;
         }
+    }
+}
+
+// Check that every FEM in the event reports the same event_number (from
+// FEMHeader3) and the same trigger_frame_number (from FEMHeader4). All
+// FEMs are clocked by the same trigger, so any mismatch indicates a sync
+// or trigger-distribution problem.
+//
+// With fewer than 2 FEMs there is nothing to compare and the check is a
+// no-op (the missing_fem check covers the "too few FEMs" case).
+void ProcessEvents::CheckTrigAndEventNumber() {
+    if (event_number_v_.size() < 2 && trigger_frame_number_v_.size() < 2) return;
+
+    const auto all_equal = [](const auto &v) {
+        for (size_t i = 1; i < v.size(); ++i) {
+            if (v[i] != v[0]) return false;
+        }
+        return true;
+    };
+
+    if (!all_equal(event_number_v_) || !all_equal(trigger_frame_number_v_)) {
+        SetErrorBit(EventErrorBit::trig_event_mismatch);
+    }
+}
+
+// Check that every FEM in the event reports the same event_frame_number
+// (from FEMHeader4 -- the frame containing the event) and the same
+// trigger_sample (from FEMHeader6 -- the sample within the frame at which
+// the trigger fired). These come from a shared frame/sample counter
+// distributed to every FEM, so they should match exactly.
+//
+// NOTE: frame and sample counters can roll over. This implementation does
+// an exact-equality comparison, which is the right thing to do as long as
+// all FEMs latch their counters on the same clock edge (rollover would
+// happen on all of them simultaneously). If we ever see false positives
+// near rollover boundaries we can add tolerance using
+// decoder::Decoder::CorrectRollover().
+void ProcessEvents::CheckFrameAndSampleNumber() {
+    if (event_frame_number_v_.size() < 2 && trigger_sample_v_.size() < 2) return;
+
+    const auto all_equal = [](const auto &v) {
+        for (size_t i = 1; i < v.size(); ++i) {
+            if (v[i] != v[0]) return false;
+        }
+        return true;
+    };
+
+    if (!all_equal(event_frame_number_v_) || !all_equal(trigger_sample_v_)) {
+        SetErrorBit(EventErrorBit::frame_sample_mismatch);
     }
 }
 
