@@ -4,6 +4,8 @@
 
 #include "process_events.h"
 #include "charge_light_decoder.h"
+#include <algorithm>
+#include <array>
 #include <cerrno>
 
 
@@ -120,6 +122,12 @@ bool ProcessEvents::GetEvent() {
     bool reading_light_channel_roi = false;
     size_t tmp_counter = 0;
 
+    // Reset the per-event error bitword. From here on, any data-format
+    // problem found while decoding this event will set a bit in
+    // error_bitword_, which the caller can read via getErrorBitword()
+    // after GetEvent() returns.
+    clearErrorBitword();
+
     // Make sure the ADC vector is cleared and ready
     charge_light_decoder_->ResetAdcWordVector();
 
@@ -138,6 +146,10 @@ bool ProcessEvents::GetEvent() {
         }
         if (decoder::Decoder::IsEventEnd(word_32)) {
             if ((event_number_ % 500) == 0) std::cout << "+++ Event [" << event_number_ << "]" << std::endl;
+            // Run all per-event data-format checks here, BEFORE FillFemDict()
+            // moves the per-FEM vectors into event_struct_. Each check sets
+            // its own bit(s) in error_bitword_ on failure.
+            CheckExpectedFems();
             FillFemDict();
             event_number_++;
             return true;
@@ -317,6 +329,50 @@ void ProcessEvents::ChargeRoi(const uint16_t channel, const std::vector<uint16_t
         charge_adc_.emplace_back(tmp_charge_words);
         charge_adc_idx_.emplace_back(tmp_charge_idx);
         charge_channel_.push_back(channel);
+    }
+}
+
+// Check that the event contains exactly the set of FEM slots configured
+// via SetExpectedSlots(). Sets:
+//   - missing_fem  if any expected slot is absent, or if a slot appears
+//                  more than once (duplicate counts as missing because the
+//                  expected slot is effectively replaced by a duplicate).
+//   - wrong_slot   if any decoded slot is not in the expected set.
+// If no expected slots have been configured, the check is skipped.
+void ProcessEvents::CheckExpectedFems() {
+    if (expected_slots_.empty()) return;
+
+    // Count occurrences of each decoded slot. Slot numbers are 5 bits in
+    // hardware (FEMHeader1.slot_number), so a fixed-size 32-entry table is
+    // both sufficient and faster than std::map for this hot path.
+    std::array<uint8_t, 32> slot_count{};
+    for (const uint16_t slot : slot_number_v_) {
+        if (slot < slot_count.size()) {
+            slot_count[slot]++;
+        } else {
+            // Slot number out of representable range -> definitely wrong.
+            SetErrorBit(EventErrorBit::wrong_slot);
+        }
+    }
+
+    for (const uint16_t slot : expected_slots_) {
+        if (slot >= slot_count.size() || slot_count[slot] != 1) {
+            SetErrorBit(EventErrorBit::missing_fem);
+            break;
+        }
+    }
+
+    // Any decoded slot not in the expected set is a wrong_slot error.
+    for (size_t slot = 0; slot < slot_count.size(); ++slot) {
+        if (slot_count[slot] == 0) continue;
+        const bool expected = std::find(expected_slots_.begin(),
+                                        expected_slots_.end(),
+                                        static_cast<uint16_t>(slot))
+                              != expected_slots_.end();
+        if (!expected) {
+            SetErrorBit(EventErrorBit::wrong_slot);
+            break;
+        }
     }
 }
 

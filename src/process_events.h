@@ -63,6 +63,34 @@ struct EventStruct {
 
 class ProcessEvents {
 public:
+    // Per-event data-format error bits. Each enumerator is the 1-based bit
+    // position inside `error_bitword_`. The bitword is cleared at the start
+    // of every GetEvent() call, so it reflects the status of the most
+    // recently decoded event.
+    //
+    // Bits 1-15 are reserved for event-level / cross-FEM checks.
+    // Bits 16-31 are reserved for decoder/word-level checks.
+    // (Matches the bit-numbering convention used by tpc_readout_monitor.h
+    //  so that this bitword can later be OR-ed into a system-wide monitor
+    //  word.)
+    //
+    // Declared as `enum class` to force qualified names everywhere
+    // (e.g. EventErrorBit::missing_fem) so it is always obvious where the
+    // identifier comes from.
+    enum class EventErrorBit : uint32_t {
+        // --- event-level checks (bits 1-15) ---
+        missing_fem            = 1,  // not all expected FEMs present in event
+        wrong_slot             = 2,  // a slot outside the expected set was seen
+        frame_sample_mismatch  = 3,  // frame# or sample# differs across FEMs
+        trig_event_mismatch    = 4,  // trigger# or event# differs across FEMs
+        missing_channels       = 5,  // a FEM did not deliver all its channels
+        adc_count_mismatch     = 6,  // ADC word count != FEMHeader2 num_adc_words
+        // --- decoder/word-level checks (bits 16-31) ---
+        bad_header_tag         = 16, // FEM header high nibble != 0xF
+        checksum_mismatch      = 17,
+        dma_timeout            = 18,
+    };
+
     explicit ProcessEvents(uint16_t light_slot, bool use_charge_roi, const std::vector<uint16_t> &channel_threshold, bool skip_beam_roi);
     ~ProcessEvents();
 
@@ -81,6 +109,19 @@ public:
     std::vector<uint32_t> GetBinaryData(size_t num_words);
     bool IsFileOpen(const std::string &file_name) { return file_name == open_file_name_; }
     void RestartFile();
+
+    // Data-format error reporting. `getErrorBitword()` returns the bitword
+    // for the last event produced by GetEvent(). `clearErrorBitword()` is
+    // normally not needed by callers (GetEvent clears it automatically) but
+    // is provided so external code can reset between manual checks.
+    uint32_t getErrorBitword() const { return error_bitword_; }
+    void clearErrorBitword() { error_bitword_ = 0; }
+
+    // Configure the set of slot numbers that every event is expected to
+    // contain. If never called the expected-slot set is empty and the
+    // missing_fem / wrong_slot checks are skipped. Used by the
+    // missing_fem / wrong_slot checks.
+    void SetExpectedSlots(const std::vector<uint16_t> &slots) { expected_slots_ = slots; }
 
 #ifdef USE_PYBIND11
     // For each FEM fill a python dictionary
@@ -142,6 +183,27 @@ private:
 
     // The event struct for when using within C++
     EventStruct event_struct_{};
+
+    // Per-event error bitword. Bit definitions are in EventErrorBits.
+    // Cleared at the start of every GetEvent() call.
+    uint32_t error_bitword_ = 0;
+
+    // Slots expected in every event. Empty by default; the caller must set
+    // it via SetExpectedSlots() to enable the missing_fem / wrong_slot
+    // checks.
+    std::vector<uint16_t> expected_slots_;
+
+    // Helper: set the bit corresponding to `b` in error_bitword_. The
+    // enumerator value is the 1-based bit position (so bit (b-1) is set).
+    void SetErrorBit(EventErrorBit b) {
+        error_bitword_ |= (1u << (static_cast<uint32_t>(b) - 1u)); // set bit b-1 to 1 (b in [1,31])
+    }
+
+    // --- per-event check helpers (run at end of GetEvent) ---
+    // Each helper inspects the just-decoded event and sets the appropriate
+    // bit(s) in error_bitword_. Keeping them as small private methods makes
+    // it easy to add new checks without touching the main GetEvent() loop.
+    void CheckExpectedFems();
 
 };
 
