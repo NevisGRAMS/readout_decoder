@@ -4,7 +4,7 @@ project(raw_decoder)
 set(CMAKE_CXX_STANDARD 17)
 
 # This allows a parent CMake to overide the value define here
-option(USE_PYTHON TRUE)
+option(USE_PYTHON FALSE)
 message("SET PYTHON TO ${USE_PYTHON}")
 
 file(GLOB DECODER_SRC src/*cpp)
