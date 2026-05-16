@@ -87,8 +87,11 @@ public:
         trig_sample_mismatch   = 6,  // FEMHeader6 trig_sample# not consistent
         missing_channels       = 7,  // a FEM did not deliver all its channels
         adc_count_mismatch     = 8,  // ADC word count != FEMHeader2 num_adc_words
+        fem_status_warning     = 9,  // FEMHeader1.overflow or .full asserted on any FEM
+        event_number_gap       = 10, // event_number jumped by !=1 vs previous event
         // --- decoder/word-level checks (bits 16-32) ---
-        bad_header_tag         = 16, // FEM header high nibble != 0xF
+        bad_header_tag         = 16, // any of the 11 header-tag nibbles (bits 12-15
+                                     // of each header 16b word) is not 0xF on any FEM
         checksum_mismatch      = 17,
         dma_timeout            = 18,
     };
@@ -258,14 +261,26 @@ private:
 
     // --- data-format check helpers ---
     // Each helper sets the appropriate bit(s) in error_bitword_. The first
-    // four operate on the whole event and run at event_end from GetEvent().
-    // CheckFemAdcCount operates on a single FEM at a time and runs at every
-    // FEM boundary AND at event_end. See implementations for details.
-    void CheckExpectedFems();
-    void CheckTrigAndEventNumber();
-    void CheckFrameAndSampleNumber();
-    void CheckChannelCounts();
-    void CheckFemAdcCount(); // operates on a single FEM at a time
+    // five operate on the whole event and run at event_end from GetEvent().
+    // CheckFemHeaders runs every time a new FEM's 6 headers have just been
+    // decoded (it inspects the current FEMHeader1..6 state) and sets both
+    // fem_status_warning AND bad_header_tag.
+    // CheckFemAdcCount runs at every FEM boundary AND at event_end (it
+    // verifies the FEM whose ADC payload just ended). See implementations
+    // for details.
+    void CheckExpectedFems();         // -> missing_fem, wrong_slot
+    void CheckTrigAndEventNumber();   // -> event_number_mismatch, trig_frame_mismatch
+    void CheckFrameAndSampleNumber(); // -> event_frame_mismatch, trig_sample_mismatch
+    void CheckChannelCounts();        // -> missing_channels
+    void CheckEventNumberGap();       // -> event_number_gap
+    void CheckFemHeaders();           // -> fem_status_warning, bad_header_tag
+    void CheckFemAdcCount();          // -> adc_count_mismatch
+
+    // Q-FEM event_number observed at the end of the previous event, used
+    // by CheckEventNumberGap to detect dropped events. -1 means "no
+    // previous event yet" (first event of the file or just after
+    // RestartFile()) and disables the gap check for this event.
+    int64_t prev_q_event_number_ = -1; // operates on a single FEM at a time
 
 };
 

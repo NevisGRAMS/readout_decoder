@@ -92,6 +92,10 @@ void ProcessEvents::RestartFile() {
     word_idx_ = 0;
     event_number_ = 0;
     binary_32b_word_counter_ = 0;
+    // The next GetEvent() call will be the first of a fresh pass; disable
+    // the gap check for it (otherwise it would compare against a stale
+    // value from the previous pass).
+    prev_q_event_number_ = -1;
 }
 
 std::vector<uint32_t> ProcessEvents::GetBinaryData(size_t num_words) {
@@ -158,6 +162,7 @@ bool ProcessEvents::GetEvent() {
             CheckTrigAndEventNumber();
             CheckFrameAndSampleNumber();
             CheckChannelCounts();
+            CheckEventNumberGap();
             FillFemDict();
             event_number_++;
             return true;
@@ -175,6 +180,9 @@ bool ProcessEvents::GetEvent() {
                 // SetFemData() pushes this new FEM's expected count onto
                 // num_adc_word_v_.
                 CheckFemAdcCount();
+                // Inspect the just-decoded headers (overflow/full flags
+                // and header_pack tags) before SetFemData() moves on.
+                CheckFemHeaders();
                 SetFemData();
                 current_fem_adc_word_count_ = 0;
             }
@@ -570,6 +578,82 @@ void ProcessEvents::CheckChannelCounts() {
                 break;
             }
         }
+    }
+}
+
+// Cross-event check: the FEM-reported event_number must increase by
+// exactly 1 between consecutive events. A larger gap means the firmware
+// dropped one or more events before they reached the readout, which is
+// invisible to all the per-event checks above. Note that GetEvent()
+// returns every event regardless of use_event_stride_ (that flag only
+// suppresses payload processing within an event), so the expected step
+// is always +1.
+//
+// Implementation notes:
+//   - The previous event_number is stored in prev_q_event_number_ (-1
+//     before the first event of a pass / after RestartFile()).
+//   - We always sample a Q-FEM (not the L-FEM), because the L-FEM has a
+//     configured offset relative to the Q-FEMs which would muddy the
+//     comparison.
+//   - If no Q-FEM is present this event we leave prev_q_event_number_
+//     unchanged, so the next event will compare against the last
+//     known-good value rather than producing a spurious second gap.
+void ProcessEvents::CheckEventNumberGap() {
+    if (slot_number_v_.empty()) return;
+
+    int64_t q_val = 0;
+    bool have_q = false;
+    for (size_t i = 0; i < slot_number_v_.size(); ++i) {
+        if (slot_number_v_[i] != light_slot_) {
+            q_val = static_cast<int64_t>(event_number_v_[i]);
+            have_q = true;
+            break;
+        }
+    }
+    if (!have_q) return;
+
+    if (prev_q_event_number_ >= 0 && q_val != prev_q_event_number_ + 1) {
+        SetErrorBit(EventErrorBit::event_number_gap);
+    }
+    prev_q_event_number_ = q_val;
+}
+
+// Per-FEM inspection of the 6 headers that were just decoded into
+// charge_light_decoder_->fem_header{1..6}_t. Runs immediately after
+// FemHeaderDecode() returns true, so it sees the CURRENT (just-decoded)
+// FEM's headers -- not any cross-FEM state. Sets:
+//   - fem_status_warning  if FEMHeader1.overflow or FEMHeader1.full is
+//                         asserted (FEM-reported buffer anomaly: data
+//                         may be lost or about to be lost).
+//   - bad_header_tag      if any of the 11 "header_pack_*" 4-bit fields
+//                         that pad each header word is not 0xF. Those
+//                         high nibbles are the same 0xF tag used by
+//                         IsHeaderWord() to detect header words in the
+//                         stream, so deviation almost always means we
+//                         lost sync inside the 6-word header block.
+//                         (Note: the leading 0xF on each header word is
+//                         what made IsHeaderWord() fire in the first
+//                         place, so this check is essentially a sanity
+//                         check that the remaining 10 tags also match.)
+void ProcessEvents::CheckFemHeaders() {
+    const auto &h1 = charge_light_decoder_->fem_header1_t;
+    const auto &h2 = charge_light_decoder_->fem_header2_t;
+    const auto &h3 = charge_light_decoder_->fem_header3_t;
+    const auto &h4 = charge_light_decoder_->fem_header4_t;
+    const auto &h5 = charge_light_decoder_->fem_header5_t;
+    const auto &h6 = charge_light_decoder_->fem_header6_t;
+
+    if (h1.overflow || h1.full) {
+        SetErrorBit(EventErrorBit::fem_status_warning);
+    }
+
+    if (h1.header_start_1 != 0xF ||
+        h2.header_pack_0  != 0xF || h2.header_pack_1 != 0xF ||
+        h3.header_pack_2  != 0xF || h3.header_pack_3 != 0xF ||
+        h4.header_pack_4  != 0xF || h4.header_pack_5 != 0xF ||
+        h5.header_pack_6  != 0xF || h5.header_pack_7 != 0xF ||
+        h6.header_pack_8  != 0xF || h6.header_pack_9 != 0xF) {
+        SetErrorBit(EventErrorBit::bad_header_tag);
     }
 }
 
