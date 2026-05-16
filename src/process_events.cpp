@@ -380,52 +380,146 @@ void ProcessEvents::CheckExpectedFems() {
     }
 }
 
-// Check that every FEM in the event reports the same event_number (from
-// FEMHeader3) and the same trigger_frame_number (from FEMHeader4). All
-// FEMs are clocked by the same trigger, so any mismatch indicates a sync
-// or trigger-distribution problem.
+// Walk the per-FEM vectors in parallel and pull out:
+//   - q_value_out / have_q_out  : the value reported by the Q-FEMs (after
+//                                 applying `transform`), and whether
+//                                 any Q-FEM was seen at all.
+//   - l_value_out / have_l_out  : the value reported by the L-FEM, and
+//                                 whether it was seen.
+//   - q_mismatch_out            : true if two or more Q-FEMs reported
+//                                 different values (after transform).
+// `transform` is applied to each raw value before comparison (used to
+// strip the reconstructed upper bits of trig_frame#, for example).
 //
-// With fewer than 2 FEMs there is nothing to compare and the check is a
-// no-op (the missing_fem check covers the "too few FEMs" case).
-void ProcessEvents::CheckTrigAndEventNumber() {
-    if (event_number_v_.size() < 2 && trigger_frame_number_v_.size() < 2) return;
-
-    const auto all_equal = [](const auto &v) {
-        for (size_t i = 1; i < v.size(); ++i) {
-            if (v[i] != v[0]) return false;
+// Private helper -- avoids copy-pasting the same loop across the four
+// per-field header checks below.
+template <typename T, typename F>
+static void find_q_and_l(const std::vector<uint16_t> &slots,
+                         const std::vector<T> &values,
+                         uint16_t light_slot,
+                         F transform,
+                         T &q_value_out, bool &have_q_out,
+                         T &l_value_out, bool &have_l_out,
+                         bool &q_mismatch_out)
+{
+    have_q_out = false;
+    have_l_out = false;
+    q_mismatch_out = false;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const T tv = transform(values[i]);
+        if (slots[i] == light_slot) {
+            l_value_out = tv;
+            have_l_out = true;
+        } else {
+            if (have_q_out && tv != q_value_out) q_mismatch_out = true;
+            q_value_out = tv;
+            have_q_out = true;
         }
-        return true;
-    };
-
-    if (!all_equal(event_number_v_) || !all_equal(trigger_frame_number_v_)) {
-        SetErrorBit(EventErrorBit::trig_event_mismatch);
     }
 }
 
-// Check that every FEM in the event reports the same event_frame_number
-// (from FEMHeader4 -- the frame containing the event) and the same
-// trigger_sample (from FEMHeader6 -- the sample within the frame at which
-// the trigger fired). These come from a shared frame/sample counter
-// distributed to every FEM, so they should match exactly.
-//
-// NOTE: frame and sample counters can roll over. This implementation does
-// an exact-equality comparison, which is the right thing to do as long as
-// all FEMs latch their counters on the same clock edge (rollover would
-// happen on all of them simultaneously). If we ever see false positives
-// near rollover boundaries we can add tolerance using
-// decoder::Decoder::CorrectRollover().
-void ProcessEvents::CheckFrameAndSampleNumber() {
-    if (event_frame_number_v_.size() < 2 && trigger_sample_v_.size() < 2) return;
+// Check event_number (FEMHeader3) and trig_frame# (FEMHeader6 low 4b):
+// Q-FEMs must all agree, and the L-FEM must additionally satisfy the
+// configured offset / equality (unless compare_q_fems_only_ is set, in
+// which case the L-FEM is excluded). Each field sets its own bit on
+// failure (event_number_mismatch / trig_frame_mismatch).
+void ProcessEvents::CheckTrigAndEventNumber() {
+    if (slot_number_v_.size() < 2) return;
+    const auto identity = [](uint32_t v) { return v; };
 
-    const auto all_equal = [](const auto &v) {
-        for (size_t i = 1; i < v.size(); ++i) {
-            if (v[i] != v[0]) return false;
+    // --- event_number (FEMHeader3) ---
+    {
+        uint32_t q_val = 0, l_val = 0;
+        bool have_q = false, have_l = false, q_mismatch = false;
+        find_q_and_l(slot_number_v_, event_number_v_, light_slot_,
+                     identity, q_val, have_q, l_val, have_l, q_mismatch);
+        if (q_mismatch) {
+            SetErrorBit(EventErrorBit::event_number_mismatch);
         }
-        return true;
-    };
+        if (have_q && have_l && !compare_q_fems_only_) {
+            const int64_t expected = static_cast<int64_t>(q_val)
+                                     + light_event_number_offset_;
+            if (static_cast<int64_t>(l_val) != expected) {
+                SetErrorBit(EventErrorBit::event_number_mismatch);
+            }
+        }
+    }
 
-    if (!all_equal(event_frame_number_v_) || !all_equal(trigger_sample_v_)) {
-        SetErrorBit(EventErrorBit::frame_sample_mismatch);
+    // --- trig_frame# (FEMHeader6, low 4 bits) ---
+    // Hardware actually stores only the low 4 bits in FEMHeader6; the
+    // upper bits in our reconstructed value come from event_frame#,
+    // which legitimately differs between L and Q. So compare only the
+    // low 4 bits. No L-FEM offset applies (it is a true per-FEM
+    // measurement that should match exactly except near trigger
+    // landing on a 16-frame boundary, which is rare).
+    {
+        const auto low4 = [](uint32_t v) -> uint32_t { return v & 0xF; };
+        uint32_t q_val = 0, l_val = 0;
+        bool have_q = false, have_l = false, q_mismatch = false;
+        find_q_and_l(slot_number_v_, trigger_frame_number_v_, light_slot_,
+                     low4, q_val, have_q, l_val, have_l, q_mismatch);
+        if (q_mismatch) {
+            SetErrorBit(EventErrorBit::trig_frame_mismatch);
+        }
+        if (have_q && have_l && !compare_q_fems_only_) {
+            if (l_val != q_val) {
+                SetErrorBit(EventErrorBit::trig_frame_mismatch);
+            }
+        }
+    }
+}
+
+// Check event_frame# (FEMHeader4) and trig_sample# (FEMHeader6).
+//
+// NOTE: frame and sample counters can roll over. Exact equality is the
+// right thing as long as all FEMs latch on the same clock edge (they
+// would roll over simultaneously). If false positives ever appear near
+// rollover boundaries we can use decoder::Decoder::CorrectRollover().
+void ProcessEvents::CheckFrameAndSampleNumber() {
+    if (slot_number_v_.size() < 2) return;
+    const auto identity = [](uint32_t v) { return v; };
+
+    // --- event_frame# (FEMHeader4) ---
+    // The L-vs-Q offset (light_event_frame_offset_, default +1) is
+    // hardware-defined (it equals the Q-FEM pre-trigger window size).
+    // Deviations from it (when not gated by compare_q_fems_only_) flag
+    // a real anomaly such as the L-FEM lagging behind by one event.
+    {
+        uint32_t q_val = 0, l_val = 0;
+        bool have_q = false, have_l = false, q_mismatch = false;
+        find_q_and_l(slot_number_v_, event_frame_number_v_, light_slot_,
+                     identity, q_val, have_q, l_val, have_l, q_mismatch);
+        if (q_mismatch) {
+            SetErrorBit(EventErrorBit::event_frame_mismatch);
+        }
+        if (have_q && have_l && !compare_q_fems_only_) {
+            const int64_t expected = static_cast<int64_t>(q_val)
+                                     + light_event_frame_offset_;
+            if (static_cast<int64_t>(l_val) != expected) {
+                SetErrorBit(EventErrorBit::event_frame_mismatch);
+            }
+        }
+    }
+
+    // --- trig_sample# (FEMHeader6, 12 bits) ---
+    // Each FEM independently latches the trigger arrival sample on its
+    // 2 MHz clock. Q-FEMs must agree. The L-FEM can differ by a few
+    // samples (per-FEM hardware trigger-input latency) and by ~255
+    // samples when the trigger lands near a frame boundary; that
+    // L-vs-Q comparison is skipped here entirely until we implement a
+    // tolerance-based / absolute-time check (TODO: needs
+    // samples_per_frame -- known to be 255 from the run config
+    // "timesize": 255).
+    {
+        uint32_t q_val = 0, l_val = 0;
+        bool have_q = false, have_l = false, q_mismatch = false;
+        find_q_and_l(slot_number_v_, trigger_sample_v_, light_slot_,
+                     identity, q_val, have_q, l_val, have_l, q_mismatch);
+        if (q_mismatch) {
+            SetErrorBit(EventErrorBit::trig_sample_mismatch);
+        }
+        // L-vs-Q trig_sample# check intentionally omitted; see comment
+        // above. When implemented it should respect compare_q_fems_only_.
     }
 }
 

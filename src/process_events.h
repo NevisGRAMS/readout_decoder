@@ -81,10 +81,12 @@ public:
         // --- event-level checks (bits 1-15) ---
         missing_fem            = 1,  // not all expected FEMs present in event
         wrong_slot             = 2,  // a slot outside the expected set was seen
-        trig_event_mismatch    = 3,  // trigger# or event# differs across FEMs
-        frame_sample_mismatch  = 4,  // frame# or sample# differs across FEMs
-        missing_channels       = 5,  // a FEM did not deliver all its channels
-        adc_count_mismatch     = 6,  // ADC word count != FEMHeader2 num_adc_words
+        event_number_mismatch  = 3,  // FEMHeader3 event_number not consistent
+        event_frame_mismatch   = 4,  // FEMHeader4 event_frame# not consistent
+        trig_frame_mismatch    = 5,  // FEMHeader6 trig_frame# low 4b not consistent
+        trig_sample_mismatch   = 6,  // FEMHeader6 trig_sample# not consistent
+        missing_channels       = 7,  // a FEM did not deliver all its channels
+        adc_count_mismatch     = 8,  // ADC word count != FEMHeader2 num_adc_words
         // --- decoder/word-level checks (bits 16-32) ---
         bad_header_tag         = 16, // FEM header high nibble != 0xF
         checksum_mismatch      = 17,
@@ -122,6 +124,24 @@ public:
     // missing_fem / wrong_slot checks are skipped. Used by the
     // missing_fem / wrong_slot checks.
     void SetExpectedSlots(const std::vector<uint16_t> &slots) { expected_slots_ = slots; }
+
+    // Configure the fixed offset between the L-FEM and the Q-FEMs for the
+    // two header counters that are NOT trigger-synchronous:
+    //   light_event_number_offset_  : L_event_number  - Q_event_number
+    //   light_event_frame_offset_   : L_event_frame#  - Q_event_frame#
+    // Defaults reflect the observed hardware behavior (-1, +1). Set to 0
+    // if the hardware is reconfigured so that the L-FEM ticks in lockstep
+    // with the Q-FEMs.
+    void SetLightEventNumberOffset(int32_t off) { light_event_number_offset_ = off; }
+    void SetLightEventFrameOffset(int32_t off)  { light_event_frame_offset_  = off; }
+
+    // When true, every L-vs-Q FEM-header comparison is skipped
+    // (event_number, event_frame#, trig_frame#, trig_sample#); only
+    // Q-FEM internal consistency is enforced. Use this to verify that
+    // the Q-FEMs are clean while debugging known L-FEM oddities (timing
+    // drift around frame boundaries, observed "L lags by one event"
+    // anomaly, etc.). Default false (all comparisons active).
+    void SetCompareQFemsOnly(bool v) { compare_q_fems_only_ = v; }
 
 #ifdef USE_PYBIND11
     // For each FEM fill a python dictionary
@@ -184,7 +204,7 @@ private:
     // The event struct for when using within C++
     EventStruct event_struct_{};
 
-    // Per-event error bitword. Bit definitions are in EventErrorBits.
+    // Per-event error bitword. Bit definitions are in EventErrorBit.
     // Cleared at the start of every GetEvent() call.
     uint32_t error_bitword_ = 0;
 
@@ -192,6 +212,17 @@ private:
     // it via SetExpectedSlots() to enable the missing_fem / wrong_slot
     // checks.
     std::vector<uint16_t> expected_slots_;
+
+    // Fixed offsets between L-FEM and Q-FEM header counters that are NOT
+    // trigger-synchronous (see SetLightEventNumberOffset /
+    // SetLightEventFrameOffset). Defaults match the behavior observed in
+    // pGRAMS_bin_441_0.dat.
+    int32_t light_event_number_offset_ = -1;
+    int32_t light_event_frame_offset_  = +1;
+
+    // If true, all L-vs-Q FEM-header comparisons are skipped (see
+    // SetCompareQFemsOnly). Default false.
+    bool compare_q_fems_only_ = false;
 
     // Helper: set the bit corresponding to `b` in error_bitword_. The
     // enumerator value is the 1-based bit position (so bit (b-1) is set).
