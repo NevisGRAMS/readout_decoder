@@ -68,8 +68,8 @@ public:
     // of every GetEvent() call, so it reflects the status of the most
     // recently decoded event.
     //
-    // Bits 1-15 are reserved for event-level / cross-FEM checks.
-    // Bits 16-31 are reserved for decoder/word-level checks.
+    // Enum values 1-15 are reserved for event-level / cross-FEM checks.
+    // Enum values 16-32 are reserved for decoder/word-level checks.
     // (Matches the bit-numbering convention used by tpc_readout_monitor.h
     //  so that this bitword can later be OR-ed into a system-wide monitor
     //  word.)
@@ -120,9 +120,8 @@ public:
     void clearErrorBitword() { error_bitword_ = 0; }
 
     // Configure the set of slot numbers that every event is expected to
-    // contain. If never called the expected-slot set is empty and the
-    // missing_fem / wrong_slot checks are skipped. Used by the
-    // missing_fem / wrong_slot checks.
+    // contain. Used by the missing_fem / wrong_slot checks; if never
+    // called both checks are skipped.
     void SetExpectedSlots(const std::vector<uint16_t> &slots) { expected_slots_ = slots; }
 
     // Configure the fixed offset between the L-FEM and the Q-FEMs for the
@@ -142,6 +141,21 @@ public:
     // drift around frame boundaries, observed "L lags by one event"
     // anomaly, etc.). Default false (all comparisons active).
     void SetCompareQFemsOnly(bool v) { compare_q_fems_only_ = v; }
+
+    // Configure how many channels every Q-FEM should report per event
+    // (used by the missing_channels check). Default 64 (full TPC FEM).
+    // Set to 0 to disable the Q-FEM channel-count check.
+    void SetExpectedChargeChannelsPerFem(uint16_t n) {
+        expected_charge_channels_per_fem_ = n;
+    }
+
+    // Configure the maximum valid L-FEM channel index. Any decoded
+    // light channel >= this value sets the missing_channels bit (the
+    // hardware has a fixed PMT count; out-of-range channel IDs almost
+    // always indicate a decoding misalignment). Default 36 to match
+    // the L-FEM channel count quoted in the data-format checklist.
+    // Set to 0 to disable the L-FEM channel-range check.
+    void SetMaxLightChannel(uint16_t n) { max_light_channel_ = n; }
 
 #ifdef USE_PYBIND11
     // For each FEM fill a python dictionary
@@ -224,19 +238,34 @@ private:
     // SetCompareQFemsOnly). Default false.
     bool compare_q_fems_only_ = false;
 
+    // Channel-count expectations used by the missing_channels check
+    // (see SetExpectedChargeChannelsPerFem / SetMaxLightChannel).
+    uint16_t expected_charge_channels_per_fem_ = 64;
+    uint16_t max_light_channel_ = 36;
+
+    // Running count of 16-bit ADC payload words for the CURRENT FEM,
+    // used by the adc_count_mismatch check. Reset at every event start
+    // and after each FEM's headers are decoded; compared to the
+    // FEMHeader2 num_adc_words value when the next FEM's headers (or
+    // event_end) arrive.
+    uint32_t current_fem_adc_word_count_ = 0;
+
     // Helper: set the bit corresponding to `b` in error_bitword_. The
     // enumerator value is the 1-based bit position (so bit (b-1) is set).
     void SetErrorBit(EventErrorBit b) {
         error_bitword_ |= (1u << (static_cast<uint32_t>(b) - 1u)); // set bit b-1 to 1 (b in [1, 32])
     }
 
-    // --- per-event check helpers (run at end of GetEvent) ---
-    // Each helper inspects the just-decoded event and sets the appropriate
-    // bit(s) in error_bitword_. Keeping them as small private methods makes
-    // it easy to add new checks without touching the main GetEvent() loop.
+    // --- data-format check helpers ---
+    // Each helper sets the appropriate bit(s) in error_bitword_. The first
+    // four operate on the whole event and run at event_end from GetEvent().
+    // CheckFemAdcCount operates on a single FEM at a time and runs at every
+    // FEM boundary AND at event_end. See implementations for details.
     void CheckExpectedFems();
     void CheckTrigAndEventNumber();
     void CheckFrameAndSampleNumber();
+    void CheckChannelCounts();
+    void CheckFemAdcCount(); // operates on a single FEM at a time
 
 };
 

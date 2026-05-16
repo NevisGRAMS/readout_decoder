@@ -146,6 +146,9 @@ bool ProcessEvents::GetEvent() {
         }
         if (decoder::Decoder::IsEventEnd(word_32)) {
             if ((event_number_ % 500) == 0) std::cout << "+++ Event [" << event_number_ << "]" << std::endl;
+            // The last FEM in the event has no trailing FEM header to
+            // trigger the check, so verify its ADC word count here.
+            CheckFemAdcCount();
             // Run all per-event data-format checks here, BEFORE FillFemDict()
             // moves the per-FEM vectors into event_struct_. Each check sets
             // its own bit(s) in error_bitword_ on failure.
@@ -154,6 +157,7 @@ bool ProcessEvents::GetEvent() {
             CheckExpectedFems();
             CheckTrigAndEventNumber();
             CheckFrameAndSampleNumber();
+            CheckChannelCounts();
             FillFemDict();
             event_number_++;
             return true;
@@ -164,7 +168,16 @@ bool ProcessEvents::GetEvent() {
 
         if (decoder::Decoder::IsHeaderWord(word_32)) {
             // returns true when the last FEM header word is reached, so set the FEM data
-            if (charge_light_decoder_->FemHeaderDecode(word_32)) SetFemData();
+            if (charge_light_decoder_->FemHeaderDecode(word_32)) {
+                // We have just decoded the 6 headers for a new FEM. The
+                // previous FEM's ADC data (if any) is now fully counted
+                // in current_fem_adc_word_count_; verify it before
+                // SetFemData() pushes this new FEM's expected count onto
+                // num_adc_word_v_.
+                CheckFemAdcCount();
+                SetFemData();
+                current_fem_adc_word_count_ = 0;
+            }
             continue;
         }
 
@@ -176,6 +189,12 @@ bool ProcessEvents::GetEvent() {
             // (32b word >> 16) & 0xFFFF is 1L the 2nd word
             uint16_t word = j == 0 ? word_32 & 0xFFFF : (word_32 >> 16) & 0xFFFF;
             if (word == 0x0) continue;
+
+            // Every non-zero 16-bit word reaching this point belongs to
+            // the current FEM's ADC payload (channel start/end markers
+            // 0x4xxx/0x5xxx/0xC000, ROI headers, and ADC samples), so
+            // count it against the FEMHeader2 num_adc_words expectation.
+            current_fem_adc_word_count_++;
 
             if (decoder::Decoder::ChargeChannelStart(word) && !read_charge_channel && slot_number != light_slot_) {
                 // std::cout << "ChargeChannel Start " << (word & 0x3F) << "\n";
@@ -338,11 +357,10 @@ void ProcessEvents::ChargeRoi(const uint16_t channel, const std::vector<uint16_t
 
 // Check that the event contains exactly the set of FEM slots configured
 // via SetExpectedSlots(). Sets:
-//   - missing_fem  if any expected slot is absent, or if a slot appears
-//                  more than once (duplicate counts as missing because the
-//                  expected slot is effectively replaced by a duplicate).
+//   - missing_fem  if any expected slot does not appear exactly once
+//                  (absent OR duplicated).
 //   - wrong_slot   if any decoded slot is not in the expected set.
-// If no expected slots have been configured, the check is skipped.
+// Skipped (both sub-checks) when no expected slots have been configured.
 void ProcessEvents::CheckExpectedFems() {
     if (expected_slots_.empty()) return;
 
@@ -523,6 +541,61 @@ void ProcessEvents::CheckFrameAndSampleNumber() {
     }
 }
 
+// Check the number of charge channels seen against the expected per-FEM
+// count, and verify that any L-FEM channel IDs are within the configured
+// valid range. Skipped fields (expected count == 0) are no-ops, allowing
+// individual sub-checks to be disabled from the caller.
+void ProcessEvents::CheckChannelCounts() {
+    // Q-FEM charge channel count. Channels are decoded in groups of 64
+    // per Q-FEM (one per ChargeChannelEnd marker), so the expected total
+    // is num_q_fems * expected_charge_channels_per_fem_.
+    if (expected_charge_channels_per_fem_ > 0) {
+        size_t num_q_fems = 0;
+        for (const uint16_t slot : slot_number_v_) {
+            if (slot != light_slot_) num_q_fems++;
+        }
+        const size_t expected = num_q_fems * expected_charge_channels_per_fem_;
+        if (charge_channel_.size() != expected) {
+            SetErrorBit(EventErrorBit::missing_channels);
+        }
+    }
+
+    // L-FEM channel-ID range. We do NOT require any specific number of
+    // ROIs (the L-FEM is in ROI mode, so the count varies per event),
+    // but every channel ID that appears must be < max_light_channel_.
+    if (max_light_channel_ > 0) {
+        for (const uint16_t ch : light_channel_) {
+            if (ch >= max_light_channel_) {
+                SetErrorBit(EventErrorBit::missing_channels);
+                break;
+            }
+        }
+    }
+}
+
+// Verify the FEM that just finished: compare current_fem_adc_word_count_
+// (incremented per 16-bit ADC word in the GetEvent() loop) against the
+// last entry of num_adc_word_v_ (= the FEMHeader2 expectation of the FEM
+// whose payload just ended). Called both when a new FEM's headers
+// complete AND at event_end, so every FEM in the event is verified
+// exactly once.
+//
+// Skips when num_adc_word_v_ is empty (called before any FEM has been
+// seen -- nothing to check yet).
+void ProcessEvents::CheckFemAdcCount() {
+    if (num_adc_word_v_.empty()) return;
+    // FEMHeader2 encodes "length minus one": empirically, across every
+    // clean event in pGRAMS_bin_441_0.dat, the actual 16-bit ADC word
+    // count for both Q-FEM and L-FEM is exactly num_adc_words + 1
+    // (equivalently, the very first channel-start marker 0x4000 of the
+    // FEM ADC stream is not included in the header field). Add the +1
+    // back here so the comparison is meaningful.
+    const uint32_t expected = num_adc_word_v_.back() + 1;
+    if (current_fem_adc_word_count_ != expected) {
+        SetErrorBit(EventErrorBit::adc_count_mismatch);
+    }
+}
+
 void ProcessEvents::SetFemData() {
     slot_number_v_.push_back(charge_light_decoder_->GetSlotNumber());
     event_number_v_.push_back(charge_light_decoder_->GetEventNumber());
@@ -536,6 +609,7 @@ void ProcessEvents::SetFemData() {
 void ProcessEvents::ClearFemVectors() {
     charge_light_decoder_->HeaderWord = 0;
     charge_channel_number_ = 0;
+    current_fem_adc_word_count_ = 0;
     charge_channel_.clear();
     charge_adc_.clear();
     charge_adc_idx_.clear();
