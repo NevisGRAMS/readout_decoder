@@ -127,15 +127,32 @@ public:
     // called both checks are skipped.
     void SetExpectedSlots(const std::vector<uint16_t> &slots) { expected_slots_ = slots; }
 
-    // Configure the fixed offset between the L-FEM and the Q-FEMs for the
-    // two header counters that are NOT trigger-synchronous:
-    //   light_event_number_offset_  : L_event_number  - Q_event_number
-    //   light_event_frame_offset_   : L_event_frame#  - Q_event_frame#
-    // Defaults reflect the observed hardware behavior (-1, +1). Set to 0
-    // if the hardware is reconfigured so that the L-FEM ticks in lockstep
-    // with the Q-FEMs.
+    // Configure the L-vs-Q offset for FEMHeader3 event_number. This is a
+    // FIXED hardware offset (the L-FEM event_number is always behind the
+    // Q-FEMs by the same amount in a given run; observed -1 in
+    // pGRAMS_bin_441_0.dat). Default -1; set to 0 if the hardware is
+    // reconfigured to tick in lockstep.
     void SetLightEventNumberOffset(int32_t off) { light_event_number_offset_ = off; }
-    void SetLightEventFrameOffset(int32_t off)  { light_event_frame_offset_  = off; }
+
+    // Configure the ALLOWED RANGE for L-vs-Q FEMHeader4 event_frame#:
+    //   light_event_frame_offset_min_ <= L_event_frame# - Q_event_frame#
+    //                                  <= light_event_frame_offset_max_
+    // A range (not a single offset) is needed because the L-FEM's
+    // event_frame# can land anywhere inside the Q-FEM readout window:
+    // the Q-FEMs span ~4 frames around the trigger (pre+trigger+post),
+    // so a span of 4 distinct values is physically expected.
+    // Defaults [+1, +1] reproduce the strict single-offset behavior;
+    // call this with e.g. (-1, +2) to allow the full 4-frame window.
+    // SetLightEventFrameOffset(int) is a convenience that sets both
+    // bounds to the same value.
+    void SetLightEventFrameOffset(int32_t off) {
+        light_event_frame_offset_min_ = off;
+        light_event_frame_offset_max_ = off;
+    }
+    void SetLightEventFrameOffsetRange(int32_t lo, int32_t hi) {
+        light_event_frame_offset_min_ = lo;
+        light_event_frame_offset_max_ = hi;
+    }
 
     // When true, every L-vs-Q FEM-header comparison is skipped
     // (event_number, event_frame#, trig_frame#, trig_sample#); only
@@ -144,6 +161,25 @@ public:
     // drift around frame boundaries, observed "L lags by one event"
     // anomaly, etc.). Default false (all comparisons active).
     void SetCompareQFemsOnly(bool v) { compare_q_fems_only_ = v; }
+
+    // Configure the trig_sample# CIRCULAR-distance tolerance check.
+    // The FEM trig_sample# is compared across FEMs on the
+    // [0, samples_per_frame) ring using the shorter wrap-around
+    // distance, so that e.g. (sample=255) and (sample=0) are treated as
+    // 1 sample apart -- this absorbs the frame-boundary case where one
+    // FEM crosses into the next frame and the other does not. The
+    // check fires when that circular distance exceeds
+    // trig_sample_tolerance_ samples.
+    //
+    // samples_per_frame defaults to 256 (standard TPC frame size,
+    // 2^8 samples at 2 MHz). Set to 0 to disable the trig_sample#
+    // check entirely.
+    // tolerance defaults to 0 (strict equality, since L vs Q is
+    // observed to be bit-exact in clean events). Loosen via this
+    // setter if per-FEM hardware trigger-input latency becomes
+    // significant in a future configuration.
+    void SetSamplesPerFrame(uint32_t spf)         { samples_per_frame_ = spf; }
+    void SetTrigSampleTolerance(uint32_t samples) { trig_sample_tolerance_ = samples; }
 
     // Configure how many channels every Q-FEM should report per event
     // (used by the missing_channels check). Default 64 (full TPC FEM).
@@ -234,12 +270,23 @@ private:
     // trigger-synchronous (see SetLightEventNumberOffset /
     // SetLightEventFrameOffset). Defaults match the behavior observed in
     // pGRAMS_bin_441_0.dat.
-    int32_t light_event_number_offset_ = -1;
-    int32_t light_event_frame_offset_  = +1;
+    int32_t light_event_number_offset_     = -1;
+    int32_t light_event_frame_offset_min_  = +1;
+    int32_t light_event_frame_offset_max_  = +1;
 
     // If true, all L-vs-Q FEM-header comparisons are skipped (see
     // SetCompareQFemsOnly). Default false.
     bool compare_q_fems_only_ = false;
+
+    // trig_sample# circular-distance tolerance parameters (see
+    // SetSamplesPerFrame / SetTrigSampleTolerance). Default tolerance 0
+    // (strict equality on the [0, samples_per_frame) ring) -- in the
+    // observed pGRAMS data Q-FEM and L-FEM agree bit-exactly on
+    // trig_sample# for every event except L-stuck anomalies and the
+    // ~2/5000 boundary-jitter cases, so any nonzero diff is a real
+    // anomaly worth flagging.
+    uint32_t samples_per_frame_     = 256;
+    uint32_t trig_sample_tolerance_ = 0;
 
     // Channel-count expectations used by the missing_channels check
     // (see SetExpectedChargeChannelsPerFem / SetMaxLightChannel).

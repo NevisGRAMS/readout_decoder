@@ -28,28 +28,34 @@ int main(int argc, char *argv[]) {
     const bool skip_beam_roi = false;
     ProcessEvents events(light_slot, use_charge_roi, channel_threshold, skip_beam_roi);
 
-    // Configure the slot numbers that every event is expected to contain.
-    // TODO: confirm the 3 Q-FEM slot numbers from the run configuration;
-    // the values below match what we observed in the first FEM header of
-    // pGRAMS_bin_441_0.dat (slot 13). Update once verified.
+    // Slot numbers every event is expected to contain. The 3 Q-FEM
+    // slots come from the run configuration (matched against the first
+    // FEM header of pGRAMS_bin_441_0.dat); update for other runs.
     events.SetExpectedSlots({13, 14, 15, light_slot});
 
-    // L-FEM offsets relative to the Q-FEMs (observed in pGRAMS_bin_441_0.dat):
-    //   L_event_number = Q_event_number - 1
-    //   L_event_frame# = Q_event_frame# + 1
-    // Set both to 0 if the hardware is reconfigured so the L-FEM ticks in
-    // lockstep with the Q-FEMs.
+    // L-FEM vs Q-FEM offsets (observed in pGRAMS_bin_441_0.dat).
+    //   event_number : fixed offset (L = Q - 1, no jitter)
+    //   event_frame# : fixed offset (L = Q + 1, no jitter)
+    // SetLightEventFrameOffsetRange(lo, hi) is also available if a future
+    // run needs to tolerate L_event_frame# landing anywhere inside the
+    // Q-FEM readout window.
     events.SetLightEventNumberOffset(-1);
     events.SetLightEventFrameOffset(+1);
 
-    // Skip all L-vs-Q FEM-header comparisons; only the Q-FEMs are
-    // checked against each other for the event_number, event_frame#,
-    // trig_frame# and trig_sample# fields. Temporary while we
-    // investigate the observed L-FEM oddities (timing drift around
-    // frame boundaries, occasional "L lags by one event" anomaly); the
-    // L-vs-Q comparison code is preserved and will be re-enabled by
-    // setting this flag back to false.
-    events.SetCompareQFemsOnly(true);
+    // trig_sample# circular-distance tolerance (in 2 MHz samples).
+    //   0   -> strict equality (default; current pGRAMS hardware shows
+    //          bit-exact L vs Q for every non-stuck event)
+    //   4   -> ~±2 us, useful if a future setup has measurable per-FEM
+    //          trigger-input latency
+    constexpr uint32_t kTrigSampleTolerance = 0;
+    events.SetTrigSampleTolerance(kTrigSampleTolerance);
+
+    // false (default): run all L-vs-Q FEM-header comparisons. This
+    // exposes the known L-FEM "stuck-event" anomaly in light-trigger
+    // runs (~14% of events in pGRAMS_bin_441_0.dat). Set to true to
+    // restrict to Q-FEM internal consistency only -- useful for
+    // monitoring clean Q-FEM behaviour without L-FEM noise.
+    events.SetCompareQFemsOnly(false);
 
     events.OpenFile(filename);
 

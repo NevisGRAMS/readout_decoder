@@ -472,12 +472,14 @@ void ProcessEvents::CheckTrigAndEventNumber() {
     }
 
     // --- trig_frame# (FEMHeader6, low 4 bits) ---
-    // Hardware actually stores only the low 4 bits in FEMHeader6; the
-    // upper bits in our reconstructed value come from event_frame#,
-    // which legitimately differs between L and Q. So compare only the
-    // low 4 bits. No L-FEM offset applies (it is a true per-FEM
-    // measurement that should match exactly except near trigger
-    // landing on a 16-frame boundary, which is rare).
+    // Hardware stores only the low 4 bits in FEMHeader6; the upper bits
+    // of our reconstructed value come from event_frame#, which legitimately
+    // differs between L and Q. So compare only the low 4 bits. No offset
+    // applies -- all FEMs latch the same physical trigger, so the low 4
+    // bits should match. Disagreement is expected in two cases:
+    //   (1) boundary jitter: trigger lands near a 16-frame boundary and
+    //       L vs Q happen to fall on opposite sides;
+    //   (2) the L-FEM "stuck-event" anomaly (low 4 bits then stale).
     {
         const auto low4 = [](uint32_t v) -> uint32_t { return v & 0xF; };
         uint32_t q_val = 0, l_val = 0;
@@ -496,20 +498,23 @@ void ProcessEvents::CheckTrigAndEventNumber() {
 }
 
 // Check event_frame# (FEMHeader4) and trig_sample# (FEMHeader6).
-//
-// NOTE: frame and sample counters can roll over. Exact equality is the
-// right thing as long as all FEMs latch on the same clock edge (they
-// would roll over simultaneously). If false positives ever appear near
-// rollover boundaries we can use decoder::Decoder::CorrectRollover().
+// event_frame# uses a strict L-vs-Q offset range; trig_sample# uses a
+// circular-distance tolerance to absorb the frame-boundary case where
+// one FEM crosses into the next frame and the other does not. Each
+// field sets its own bit on failure (event_frame_mismatch /
+// trig_sample_mismatch).
 void ProcessEvents::CheckFrameAndSampleNumber() {
     if (slot_number_v_.size() < 2) return;
     const auto identity = [](uint32_t v) { return v; };
 
     // --- event_frame# (FEMHeader4) ---
-    // The L-vs-Q offset (light_event_frame_offset_, default +1) is
-    // hardware-defined (it equals the Q-FEM pre-trigger window size).
-    // Deviations from it (when not gated by compare_q_fems_only_) flag
-    // a real anomaly such as the L-FEM lagging behind by one event.
+    // Q-FEMs must agree exactly. The L-FEM is allowed within the
+    // configured range [light_event_frame_offset_min_,
+    // light_event_frame_offset_max_]; SetLightEventFrameOffsetRange()
+    // widens it to cover the full Q-FEM readout window when needed.
+    // Deviations outside the range flag a real anomaly such as the
+    // L-FEM "stuck-event" lag (the L value carries over from a previous
+    // event, drifting hundreds of frames from Q).
     {
         uint32_t q_val = 0, l_val = 0;
         bool have_q = false, have_l = false, q_mismatch = false;
@@ -519,33 +524,55 @@ void ProcessEvents::CheckFrameAndSampleNumber() {
             SetErrorBit(EventErrorBit::event_frame_mismatch);
         }
         if (have_q && have_l && !compare_q_fems_only_) {
-            const int64_t expected = static_cast<int64_t>(q_val)
-                                     + light_event_frame_offset_;
-            if (static_cast<int64_t>(l_val) != expected) {
+            const int64_t diff = static_cast<int64_t>(l_val)
+                                 - static_cast<int64_t>(q_val);
+            if (diff < light_event_frame_offset_min_ ||
+                diff > light_event_frame_offset_max_) {
                 SetErrorBit(EventErrorBit::event_frame_mismatch);
             }
         }
     }
 
-    // --- trig_sample# (FEMHeader6, 12 bits) ---
-    // Each FEM independently latches the trigger arrival sample on its
-    // 2 MHz clock. Q-FEMs must agree. The L-FEM can differ by a few
-    // samples (per-FEM hardware trigger-input latency) and by ~255
-    // samples when the trigger lands near a frame boundary; that
-    // L-vs-Q comparison is skipped here entirely until we implement a
-    // tolerance-based / absolute-time check (TODO: needs
-    // samples_per_frame -- known to be 255 from the run config
-    // "timesize": 255).
-    {
+    // --- trig_sample# (FEMHeader6) ---
+    // Compare across FEMs using the CIRCULAR distance on the
+    // [0, samples_per_frame) ring:
+    //     raw_diff      = |L_sample - Q_sample|
+    //     circular_diff = min(raw_diff, samples_per_frame - raw_diff)
+    //     flag if circular_diff > trig_sample_tolerance_
+    // The circular distance treats e.g. sample=255 and sample=0 as 1
+    // sample apart, removing the false positive that strict arithmetic
+    // would produce when one FEM crosses into the next frame and the
+    // other does not. Independent of trig_frame# (bit 5).
+    // Skipped when samples_per_frame_ == 0.
+    if (samples_per_frame_ > 0) {
+        const auto circ_diff = [this](uint32_t a, uint32_t b) {
+            const uint32_t raw = (a > b) ? (a - b) : (b - a);
+            const uint32_t wrap = samples_per_frame_ - raw;
+            return raw < wrap ? raw : wrap;
+        };
         uint32_t q_val = 0, l_val = 0;
         bool have_q = false, have_l = false, q_mismatch = false;
-        find_q_and_l(slot_number_v_, trigger_sample_v_, light_slot_,
-                     identity, q_val, have_q, l_val, have_l, q_mismatch);
+        for (size_t i = 0; i < slot_number_v_.size(); ++i) {
+            const uint32_t v = trigger_sample_v_[i];
+            if (slot_number_v_[i] == light_slot_) {
+                l_val = v;
+                have_l = true;
+            } else {
+                if (have_q && circ_diff(v, q_val) > trig_sample_tolerance_) {
+                    q_mismatch = true;
+                }
+                q_val = v;
+                have_q = true;
+            }
+        }
         if (q_mismatch) {
             SetErrorBit(EventErrorBit::trig_sample_mismatch);
         }
-        // L-vs-Q trig_sample# check intentionally omitted; see comment
-        // above. When implemented it should respect compare_q_fems_only_.
+        if (have_q && have_l && !compare_q_fems_only_) {
+            if (circ_diff(l_val, q_val) > trig_sample_tolerance_) {
+                SetErrorBit(EventErrorBit::trig_sample_mismatch);
+            }
+        }
     }
 }
 
