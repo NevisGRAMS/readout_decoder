@@ -151,8 +151,10 @@ bool ProcessEvents::GetEvent() {
         if (decoder::Decoder::IsEventEnd(word_32)) {
             if ((event_number_ % 500) == 0) std::cout << "+++ Event [" << event_number_ << "]" << std::endl;
             // The last FEM in the event has no trailing FEM header to
-            // trigger the check, so verify its ADC word count here.
+            // trigger the check, so verify its ADC word count and
+            // checksum here.
             CheckFemAdcCount();
+            CheckFemChecksum();
             // Run all per-event data-format checks here, BEFORE FillFemDict()
             // moves the per-FEM vectors into event_struct_. Each check sets
             // its own bit(s) in error_bitword_ on failure.
@@ -176,15 +178,18 @@ bool ProcessEvents::GetEvent() {
             if (charge_light_decoder_->FemHeaderDecode(word_32)) {
                 // We have just decoded the 6 headers for a new FEM. The
                 // previous FEM's ADC data (if any) is now fully counted
-                // in current_fem_adc_word_count_; verify it before
-                // SetFemData() pushes this new FEM's expected count onto
-                // num_adc_word_v_.
+                // in current_fem_adc_word_count_ / current_fem_checksum_;
+                // verify both before SetFemData() pushes this new FEM's
+                // expectations onto num_adc_word_v_ / check_sum_v_.
                 CheckFemAdcCount();
+                CheckFemChecksum();
                 // Inspect the just-decoded headers (overflow/full flags
                 // and header_pack tags) before SetFemData() moves on.
                 CheckFemHeaders();
                 SetFemData();
                 current_fem_adc_word_count_ = 0;
+                current_fem_checksum_       = 0;
+                last_payload_word_          = 0;
             }
             continue;
         }
@@ -200,9 +205,13 @@ bool ProcessEvents::GetEvent() {
 
             // Every non-zero 16-bit word reaching this point belongs to
             // the current FEM's ADC payload (channel start/end markers
-            // 0x4xxx/0x5xxx/0xC000, ROI headers, and ADC samples), so
-            // count it against the FEMHeader2 num_adc_words expectation.
+            // 0x4xxx/0x5xxx/0xC000, ROI headers, ADC samples). Feed it
+            // into both the FEMHeader2 word-count check and the
+            // FEMHeader5 checksum check; remember the last word seen
+            // for the L-FEM's "exclude closing 0xC000" rule below.
             current_fem_adc_word_count_++;
+            current_fem_checksum_ += word;
+            last_payload_word_ = word;
 
             if (decoder::Decoder::ChargeChannelStart(word) && !read_charge_channel && slot_number != light_slot_) {
                 // std::cout << "ChargeChannel Start " << (word & 0x3F) << "\n";
@@ -707,6 +716,27 @@ void ProcessEvents::CheckFemAdcCount() {
     }
 }
 
+// Verify the FEM that just finished: compare the running checksum
+// against FEMHeader5.checksum (pushed into check_sum_v_ on decode).
+// Same call sites as CheckFemAdcCount; skips if no FEM has finished.
+//
+// Q-FEM and L-FEM differ on whether the closing channel-end marker is
+// included in the firmware checksum (observed empirically):
+//   - Q-FEM: INCLUDES the closing 0x503F -> compare full accumulator.
+//   - L-FEM: EXCLUDES the closing 0xC000 -> subtract last_payload_word_.
+// FEMHeader5 only stores 24 bits, so the 32-bit accumulator's natural
+// overflow is harmless as long as we mask to the low 24 bits.
+void ProcessEvents::CheckFemChecksum() {
+    if (check_sum_v_.empty()) return;
+    const bool is_light = (slot_number_v_.back() == light_slot_);
+    const uint32_t sum = is_light
+                           ? (current_fem_checksum_ - last_payload_word_)
+                           : current_fem_checksum_;
+    if ((sum & 0xFFFFFFu) != (check_sum_v_.back() & 0xFFFFFFu)) {
+        SetErrorBit(EventErrorBit::checksum_mismatch);
+    }
+}
+
 void ProcessEvents::SetFemData() {
     slot_number_v_.push_back(charge_light_decoder_->GetSlotNumber());
     event_number_v_.push_back(charge_light_decoder_->GetEventNumber());
@@ -721,6 +751,8 @@ void ProcessEvents::ClearFemVectors() {
     charge_light_decoder_->HeaderWord = 0;
     charge_channel_number_ = 0;
     current_fem_adc_word_count_ = 0;
+    current_fem_checksum_       = 0;
+    last_payload_word_          = 0;
     charge_channel_.clear();
     charge_adc_.clear();
     charge_adc_idx_.clear();

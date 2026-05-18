@@ -300,6 +300,13 @@ private:
     // event_end) arrive.
     uint32_t current_fem_adc_word_count_ = 0;
 
+    // Running checksum of every 16-bit payload word for the CURRENT
+    // FEM, and the most-recently-added word (the closing channel-end
+    // marker, kept so L-FEM can exclude it). Reset alongside
+    // current_fem_adc_word_count_; consumed by CheckFemChecksum.
+    uint32_t current_fem_checksum_ = 0;
+    uint16_t last_payload_word_    = 0;
+
     // Helper: set the bit corresponding to `b` in error_bitword_. The
     // enumerator value is the 1-based bit position (so bit (b-1) is set).
     void SetErrorBit(EventErrorBit b) {
@@ -322,6 +329,7 @@ private:
     void CheckEventNumberGap();       // -> event_number_gap
     void CheckFemHeaders();           // -> fem_status_warning, bad_header_tag
     void CheckFemAdcCount();          // -> adc_count_mismatch
+    void CheckFemChecksum();          // -> checksum_mismatch
 
     // Q-FEM event_number observed at the end of the previous event, used
     // by CheckEventNumberGap to detect dropped events. -1 means "no
