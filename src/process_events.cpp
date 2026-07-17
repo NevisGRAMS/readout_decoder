@@ -23,16 +23,21 @@ ProcessEvents::ProcessEvents(const uint16_t light_slot,
 }
 
 ProcessEvents::~ProcessEvents() {
+    CloseFile();
+    charge_light_decoder_.reset(nullptr);
+}
 
+void ProcessEvents::CloseFile() {
+    word_idx_ = 0;
+    event_number_ = 0;
+    binary_32b_word_counter_ = 0;
     if (data_file_) {
         std::cout << "Closing data file!" << std::endl;
         open_file_name_ = "";
         file_buffer_.reset(nullptr);
         fclose(data_file_);
-        //delete[] data_file_; // FIXME memory freed twice!
         data_file_ = nullptr;
     }
-    charge_light_decoder_.reset(nullptr);
 }
 
 bool ProcessEvents::OpenFile(const std::string &file_name) {
@@ -41,19 +46,7 @@ bool ProcessEvents::OpenFile(const std::string &file_name) {
         std::cout << "File already opened!" << std::endl;
         return true;
     }
-    // Check if the file is already open
-    // In case there's a file already open
-    word_idx_ = 0;
-    event_number_ = 0;
-    binary_32b_word_counter_ = 0;
-    if (data_file_) {
-        file_buffer_.reset(nullptr);
-        std::cout << "Closing data file!" << std::endl;
-        fclose(data_file_);
-        //delete[] data_file_; // FIXME memory freed twice!
-        data_file_ = nullptr;
-        open_file_name_ = "";
-    }
+    CloseFile();
 
     std::cout << "Opening file " << file_name << std::endl;
     data_file_ = fopen(file_name.c_str(), "rb");

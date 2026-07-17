@@ -100,6 +100,7 @@ public:
     ~ProcessEvents();
 
     bool OpenFile(const std::string &file_name);
+    void CloseFile();
     bool GetNumEvents(size_t num_events);
     bool GetEvent();
 
@@ -114,6 +115,8 @@ public:
     std::vector<uint32_t> GetBinaryData(size_t num_words);
     bool IsFileOpen(const std::string &file_name) { return file_name == open_file_name_; }
     void RestartFile();
+    // Index of the event most recently returned by GetEvent() (0-based).
+    size_t GetLastEventIndex() const { return event_number_ > 0 ? event_number_ - 1 : 0; }
 
     // Data-format error reporting. `getErrorBitword()` returns the bitword
     // for the last event produced by GetEvent(). `clearErrorBitword()` is
