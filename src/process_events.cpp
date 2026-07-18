@@ -283,6 +283,7 @@ bool ProcessEvents::GetEvent() {
                         light_header_tag_.push_back(charge_light_decoder_->GetLightHeaderTag());
                         light_word_tag_.push_back(charge_light_decoder_->GetLightWordTag());
                         light_frame_number_.push_back(charge_light_decoder_->GetLightFrameNumber());
+                        light_frame_mod8_.push_back(charge_light_decoder_->GetLightFrameMod8());
                         light_sample_number_.push_back(charge_light_decoder_->GetLightSampleNumber());
                     }
                     charge_light_decoder_->ResetAdcWordVector();
@@ -755,6 +756,7 @@ void ProcessEvents::ClearFemVectors() {
     light_word_tag_.clear();
     light_adc_.clear();
     light_frame_number_.clear();
+    light_frame_mod8_.clear();
     light_sample_number_.clear();
     event_number_v_.clear();
     slot_number_v_.clear();
@@ -841,6 +843,7 @@ void ProcessEvents::FillFemDict() {
     event_struct_.light_header_tag = std::move(light_header_tag_);
     event_struct_.light_word_tag = std::move(light_word_tag_);
     event_struct_.light_frame_number = std::move(light_frame_number_);
+    event_struct_.light_frame_mod8 = std::move(light_frame_mod8_);
     event_struct_.light_sample_number = std::move(light_sample_number_);
     event_struct_.light_adc = std::move(light_adc_);
     event_struct_.charge_channel = std::move(charge_channel_);

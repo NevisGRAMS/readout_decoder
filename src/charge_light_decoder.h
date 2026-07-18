@@ -224,6 +224,7 @@ namespace decoder {
         uint8_t GetLightWordTag() const { return light_header1_t.word_tag; }
         // Header 2 & 3
         uint32_t GetLightFrameNumber() const;
+        uint8_t GetLightFrameMod8() const { return light_header2_t.frame_num & 0x7; }
         uint32_t GetLightSampleNumber() const {
             return ((light_header2_t.sample_num_upper & 0x1F) << 12) | (light_header3_t.sample_num_lower & 0xFFF);
         };

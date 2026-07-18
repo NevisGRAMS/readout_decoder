@@ -26,6 +26,7 @@ struct EventStruct {
     std::vector<uint8_t> light_header_tag;
     std::vector<uint8_t> light_word_tag;
     std::vector<uint32_t> light_frame_number;
+    std::vector<uint8_t> light_frame_mod8;
     std::vector<uint16_t> light_sample_number; // 32b
     std::vector<std::vector<uint16_t>> light_adc;
     // FEM data
@@ -48,6 +49,7 @@ struct EventStruct {
         light_header_tag.clear();
         light_word_tag.clear();
         light_frame_number.clear();
+        light_frame_mod8.clear();
         light_sample_number.clear(); // 32b
         light_adc.clear();
         // FEM data
@@ -244,6 +246,7 @@ private:
     std::vector<uint8_t> light_header_tag_{};
     std::vector<uint8_t> light_word_tag_{};
     std::vector<uint32_t> light_frame_number_{};
+    std::vector<uint8_t> light_frame_mod8_{};
     std::vector<uint16_t> light_sample_number_{}; // 32b
     std::vector<std::vector<uint16_t>> channel_full_waveform_{};
     std::vector<std::vector<size_t>> channel_full_axis_{};
