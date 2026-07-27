@@ -830,6 +830,9 @@ void ProcessEvents::FillFemDict() {
     fem_dict_["charge_channel"] = vector_to_numpy_array_1d(charge_channel_);
     fem_dict_["charge_adc_words"] = vector_to_numpy_array_2d(charge_adc_);
     fem_dict_["charge_adc_idx"] = vector_to_numpy_array_2d(charge_adc_idx_);
+    // Errorbits
+    pybind11::module_ np = pybind11::module_::import("numpy");
+    fem_dict_["error_bitword"] = np.attr("uint32")(ProcessEvents::getErrorBitword());
 
     event_dict_ = fem_dict_;
 
@@ -853,6 +856,7 @@ void ProcessEvents::FillFemDict() {
     event_struct_.charge_channel = std::move(charge_channel_);
     event_struct_.charge_adc = std::move(charge_adc_);
     event_struct_.charge_adc_idx = std::move(charge_adc_idx_);
+    event_struct_.error_bitword = ProcessEvents::getErrorBitword();
 
 #endif
 }

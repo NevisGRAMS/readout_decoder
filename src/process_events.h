@@ -36,6 +36,8 @@ struct EventStruct {
     std::vector<uint32_t> trigger_frame_number; //32b
     std::vector<uint32_t> check_sum; //32b
     std::vector<uint32_t> trigger_sample; //32b
+    std::uint32_t error_bitword; //32b
+
 
     void clear_event() {
         // Charge

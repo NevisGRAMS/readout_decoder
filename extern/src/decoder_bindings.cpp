@@ -78,6 +78,8 @@ py::array_t<double> ExtReconstructLightAxis(double trig_frame, double trig_sampl
 }
 
 PYBIND11_MODULE(decoder_bindings, m) {
+    pybind11::module_ np = pybind11::module_::import("numpy");
+    
     py::class_<ProcessEvents>(m, "ProcessEvents")
         // Constructor
         .def(py::init<const uint16_t, bool, const std::vector<uint16_t>, bool>(),
@@ -88,6 +90,24 @@ PYBIND11_MODULE(decoder_bindings, m) {
         .def("charge_roi", &ProcessEvents::ChargeRoi)
         .def("get_event_dict", &ProcessEvents::GetEventDict);
 
-        m.def("get_full_light_waveform", &ExtReconstructLightWaveforms);
-        m.def("get_full_light_axis", &ExtReconstructLightAxis);
+    m.def("get_full_light_waveform", &ExtReconstructLightWaveforms);
+    m.def("get_full_light_axis", &ExtReconstructLightAxis);
+
+    pybind11::enum_<ProcessEvents::EventErrorBit>(m, "EventErrorBit", pybind11::arithmetic())
+        .value("missing_fem", ProcessEvents::EventErrorBit::missing_fem)
+        .value("wrong_slot", ProcessEvents::EventErrorBit::wrong_slot)
+        .value("event_number_mismatch", ProcessEvents::EventErrorBit::event_number_mismatch)
+        .value("event_frame_mismatch", ProcessEvents::EventErrorBit::event_frame_mismatch)
+        .value("trig_frame_mismatch", ProcessEvents::EventErrorBit::trig_frame_mismatch)
+        .value("trig_sample_mismatch", ProcessEvents::EventErrorBit::trig_sample_mismatch)
+        .value("missing_channels", ProcessEvents::EventErrorBit::missing_channels)
+        .value("adc_count_mismatch", ProcessEvents::EventErrorBit::adc_count_mismatch)
+        .value("fem_status_warning", ProcessEvents::EventErrorBit::fem_status_warning)
+        .value("event_number_gap", ProcessEvents::EventErrorBit::event_number_gap)
+        .value("bad_header_tag", ProcessEvents::EventErrorBit::bad_header_tag)
+        .value("checksum_mismatch", ProcessEvents::EventErrorBit::checksum_mismatch)
+        .value("dma_timeout", ProcessEvents::EventErrorBit::dma_timeout)
+        .export_values(); // Allows accessing values directly if needed
+
+    
 }
