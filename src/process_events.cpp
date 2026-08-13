@@ -240,38 +240,15 @@ bool ProcessEvents::GetEvent() {
             else if (decoder::Decoder::LightChannelEnd(word) && slot_number == light_slot_) {
                 read_light_channel = false;
             }
-            // ROIs within a light FEM
+            // ROIs within a light FEM.
+            // Layout (pGRAMS_Data_Readout_Format.pdf §2.b):
+            //   H1 0x9xxx, H2/H3 0xAxxx, then ADC 0xAxxx (some 0x8xxx),
+            //   last ADC 0xBxxx. H2/H3 share tag bits with ADC, so they are
+            //   skipped by position. Do not treat words before H1 as headers.
             else if (read_light_channel) {
-                // std::cout <<  std::hex << word << ",";
-                if (!decoder::Decoder::LightChannelIntmed(word)) {
-                    // std::cerr << "Unexpected word ID!" << std::endl;
-                }
-                if (decoder::Decoder::LightRoiHeader1(word) || !light_word_header_done) {
-                    // We need to check first in case there was no ROI end marker in which case we
-                    // need to reset the ROI header state machine and clear the sample array.
-                    if (decoder::Decoder::LightRoiHeader1(word)) {
-                        // If there was no end of ROI marker, drop data, reset and keep going
-                        if (reading_light_channel_roi) {
-                            charge_light_decoder_->LightWord = 0;
-                            charge_light_decoder_->ResetAdcWordVector();
-                        }
-                        reading_light_channel_roi = true;
-                    }
-                    if (decoder::Decoder::LightValidRoiHeader(word)) light_word_header_done = charge_light_decoder_->FemLightDecode(word);
-                    // Unexpected end ROI marker, reset everything
-                    if (decoder::Decoder::LightRoiEnd(word)) {
-                        charge_light_decoder_->LightWord = 0;
-                        charge_light_decoder_->ResetAdcWordVector();
-                        reading_light_channel_roi = false;
-                        light_word_header_done = false;
-                    }
-                    // std::cout << " RH1" << std::dec << " [" << tmp_counter << "] ";
-                }
-                else if (decoder::Decoder::LightRoiEnd(word) && reading_light_channel_roi) {
-                    // std::cout << " RE" << std::dec << " ["<< tmp_counter << "] ";
-                    charge_light_decoder_->LightWord = 0;
-                    uint16_t disc_id = charge_light_decoder_->GetLightTriggerId();
-                    if(process_event_ && (!skip_beam_roi_ || (disc_id != 0x4)) && reading_light_channel_roi) {
+                auto push_light_roi = [&]() {
+                    const uint16_t disc_id = charge_light_decoder_->GetLightTriggerId();
+                    if (process_event_ && (!skip_beam_roi_ || (disc_id != 0x4))) {
                         light_adc_.push_back(charge_light_decoder_->GetAdcWords());
                         light_channel_.push_back(charge_light_decoder_->GetLightChannel());
                         light_trigger_id_.push_back(disc_id);
@@ -281,24 +258,41 @@ bool ProcessEvents::GetEvent() {
                         light_frame_mod8_.push_back(charge_light_decoder_->GetLightFrameMod8());
                         light_sample_number_.push_back(charge_light_decoder_->GetLightSampleNumber());
                     }
+                    charge_light_decoder_->LightWord = 0;
                     charge_light_decoder_->ResetAdcWordVector();
                     light_word_header_done = false;
                     reading_light_channel_roi = false;
                     tmp_counter = 0;
+                };
+
+                if (decoder::Decoder::LightRoiHeader1(word)) {
+                    if (reading_light_channel_roi && light_word_header_done) {
+                        push_light_roi();
+                    }
+                    charge_light_decoder_->LightWord = 0;
+                    charge_light_decoder_->ResetAdcWordVector();
+                    reading_light_channel_roi = true;
+                    light_word_header_done = charge_light_decoder_->FemLightDecode(word);
+                }
+                else if (reading_light_channel_roi && !light_word_header_done) {
+                    if (decoder::Decoder::LightRoiEnd(word)) {
+                        charge_light_decoder_->LightWord = 0;
+                        charge_light_decoder_->ResetAdcWordVector();
+                        reading_light_channel_roi = false;
+                        light_word_header_done = false;
+                    } else {
+                        light_word_header_done = charge_light_decoder_->FemLightDecode(word);
+                    }
+                }
+                else if (decoder::Decoder::LightRoiEnd(word) && reading_light_channel_roi) {
+                    // PDF: bits[13:12]==3 is the last ADC value of the readout,
+                    // not a terminator to drop. Include the 12-bit sample.
+                    charge_light_decoder_->DecodeAdcWord(word);
+                    push_light_roi();
                 }
                 else if (reading_light_channel_roi && light_word_header_done) {
-                    // ADC samples after the 3 ROI header words.
-                    // Firmware usually tags them 0xAxxx (bits[13:12]==2 == LightRoiHeader2),
-                    // but every 8th sample is tagged 0x8xxx (bits[13:12]==0). Both carry a
-                    // valid 12-bit ADC in the low bits; requiring only LightRoiHeader2 drops
-                    // exactly 32 samples from a 256-sample ROI (→ 224). Match DQM/Python:
-                    // accept any non-header1 / non-end intermediate word as ADC.
                     tmp_counter++;
                     charge_light_decoder_->DecodeAdcWord(word);
-                }
-                else {
-                    // std::cout << "Unexpected light word! " << (word & 0x3000)  << " "
-                    // << light_word_header_done << std::endl;
                 }
             }
         }
@@ -794,20 +788,19 @@ void ProcessEvents::FillFemDict() {
         channel_full_waveform_.emplace_back();
         channel_full_axis_.emplace_back();
     }
-    // All ROIs should have the same number of samples but the hardware can fail
-    // and cause samples to be dropped. Since numpy cannot handle ragged arrays
-    // we set all the ROIs to the same length filling the missing samples with
-    // 2^16 values which is obviously not an actual ADC value
-    size_t max_size = 0;
-    for (const auto & roi : light_adc_) { // for each ROI
-        max_size = std::max(max_size, roi.size()); // num ROI samples
-    }
-
-    for (auto & roi : light_adc_) { // for each ROI
-        roi.resize(max_size, UINT16_MAX); // ensure they are all the same length
-    }
 
 #ifdef USE_PYBIND11
+    // Numpy cannot handle ragged arrays. Pad a copy only for the pybind
+    // dict; EventStruct keeps the true ROI lengths for C++ metrics.
+    std::vector<std::vector<uint16_t>> light_adc_rect = light_adc_;
+    size_t max_size = 0;
+    for (const auto & roi : light_adc_rect) {
+        max_size = std::max(max_size, roi.size());
+    }
+    for (auto & roi : light_adc_rect) {
+        roi.resize(max_size, UINT16_MAX);
+    }
+
     pybind11::dict fem_dict_;
     // FEM header
     fem_dict_["event_index"] = event_number_;
@@ -825,7 +818,7 @@ void ProcessEvents::FillFemDict() {
     fem_dict_["light_word_tag"] = vector_to_numpy_array_1d(light_word_tag_);
     fem_dict_["light_frame_number"] = vector_to_numpy_array_1d(light_frame_number_);
     fem_dict_["light_readout_sample"] = vector_to_numpy_array_1d(light_sample_number_);
-    fem_dict_["light_adc_words"] = vector_to_numpy_array_2d(light_adc_);
+    fem_dict_["light_adc_words"] = vector_to_numpy_array_2d(light_adc_rect);
     // Charge
     fem_dict_["charge_channel"] = vector_to_numpy_array_1d(charge_channel_);
     fem_dict_["charge_adc_words"] = vector_to_numpy_array_2d(charge_adc_);

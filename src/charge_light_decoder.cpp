@@ -7,8 +7,7 @@
 namespace decoder {
 
     void Decoder::DecodeAdcWord(const uint16_t word) {
-        std::memcpy(&adc_word_t, &word, sizeof(adc_word_t));
-        adc_word_array_.push_back(adc_word_t.adc_word);
+        adc_word_array_.push_back(static_cast<uint16_t>(word & 0xFFF));
     }
 
     bool Decoder::FemLightDecode(const uint16_t header_word) {
