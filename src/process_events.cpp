@@ -267,11 +267,6 @@ bool ProcessEvents::GetEvent() {
                     }
                     // std::cout << " RH1" << std::dec << " [" << tmp_counter << "] ";
                 }
-                else if (decoder::Decoder::LightRoiHeader2(word) && reading_light_channel_roi) {
-                    tmp_counter++;
-                    charge_light_decoder_->DecodeAdcWord(word);
-                    // std::cout << " RH2" << std::dec << " [" << tmp_counter << "] ";
-                }
                 else if (decoder::Decoder::LightRoiEnd(word) && reading_light_channel_roi) {
                     // std::cout << " RE" << std::dec << " ["<< tmp_counter << "] ";
                     charge_light_decoder_->LightWord = 0;
@@ -290,6 +285,16 @@ bool ProcessEvents::GetEvent() {
                     light_word_header_done = false;
                     reading_light_channel_roi = false;
                     tmp_counter = 0;
+                }
+                else if (reading_light_channel_roi && light_word_header_done) {
+                    // ADC samples after the 3 ROI header words.
+                    // Firmware usually tags them 0xAxxx (bits[13:12]==2 == LightRoiHeader2),
+                    // but every 8th sample is tagged 0x8xxx (bits[13:12]==0). Both carry a
+                    // valid 12-bit ADC in the low bits; requiring only LightRoiHeader2 drops
+                    // exactly 32 samples from a 256-sample ROI (→ 224). Match DQM/Python:
+                    // accept any non-header1 / non-end intermediate word as ADC.
+                    tmp_counter++;
+                    charge_light_decoder_->DecodeAdcWord(word);
                 }
                 else {
                     // std::cout << "Unexpected light word! " << (word & 0x3000)  << " "
