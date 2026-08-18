@@ -70,6 +70,9 @@ public:
     // of every GetEvent() call, so it reflects the status of the most
     // recently decoded event.
     //
+    // LBW 0x4001 always carries OR (`error_bit_word`). Per-bit counts
+    // (`error_bit_words`) are optional (LBW_ERROR_BIT_COUNTS env; omitted when off).
+    // Full-event 0x4005 carries this event's word as `event_error_bit_word`.
     // Enum values 1-15 are reserved for event-level / cross-FEM checks.
     // Enum values 16-32 are reserved for decoder/word-level checks.
     // (Matches the bit-numbering convention used by tpc_readout_monitor.h
