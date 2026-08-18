@@ -105,6 +105,10 @@ public:
     void CloseFile();
     bool GetNumEvents(size_t num_events);
     bool GetEvent();
+    // Scan to the next EventEnd without FEM/ADC decode. Increments event index.
+    bool SkipOneEvent();
+    // Index of the next event GetEvent()/SkipOneEvent() will consume (0-based).
+    size_t NextEventIndex() const { return event_number_; }
 
     void FillFemDict();
     void SetFemData();
@@ -112,7 +116,7 @@ public:
     void ReconstructLightWaveforms();
     void ChargeRoi(uint16_t channel, const std::vector<uint16_t> &charge_words);
     void UseEventStride(const bool use_event_stride) { use_event_stride_ = use_event_stride; }
-    void SetEventStride(const size_t event_stride) { event_stride_ = event_stride; }
+    void SetEventStride(const size_t event_stride) { event_stride_ = event_stride == 0 ? 1 : event_stride; }
     EventStruct &GetEventStruct() { return event_struct_; }
     std::vector<uint32_t> GetBinaryData(size_t num_words);
     bool IsFileOpen(const std::string &file_name) { return file_name == open_file_name_; }
@@ -215,7 +219,8 @@ private:
     bool use_charge_roi_;
     static constexpr size_t num_light_channels_ = 32;
 
-    // If set to false, only decode every N events (based on event start/end)
+    // If true, GetEvent() fast-skips unselected events (EventStart→EventEnd only)
+    // and fully decodes every Nth event (event_number_ % event_stride_ == 0).
     bool use_event_stride_ = false;
     size_t event_stride_ = 1;
 

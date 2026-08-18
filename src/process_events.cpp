@@ -128,6 +128,14 @@ bool ProcessEvents::GetEvent() {
     // Make sure the ADC vector is cleared and ready
     charge_light_decoder_->ResetAdcWordVector();
 
+    if (use_event_stride_ && event_stride_ > 1) {
+        while ((event_number_ % event_stride_) != 0) {
+            if (!SkipOneEvent()) {
+                return false;
+            }
+        }
+    }
+
     // This will run from the start of the event until
     // end of event marker is reached or if all words are
     // read from file.
@@ -161,9 +169,6 @@ bool ProcessEvents::GetEvent() {
             FillFemDict();
             event_number_++;
             return true;
-        }
-        if (use_event_stride_ && ((event_number_ % event_stride_) != 0)) {
-            process_event_ = false;
         }
 
         if (decoder::Decoder::IsHeaderWord(word_32)) {
@@ -304,6 +309,24 @@ bool ProcessEvents::GetEvent() {
     }
 
     std::cout << "event_number_: " << event_number_ << std::endl;
+    return false;
+}
+
+bool ProcessEvents::SkipOneEvent() {
+    while (word_idx_ < file_num_words_) {
+        const uint32_t word_32 = file_buffer_[word_idx_];
+        word_idx_++;
+        if (decoder::Decoder::IsEventStart(word_32)) {
+            continue;
+        }
+        if (decoder::Decoder::IsEventEnd(word_32)) {
+            if ((event_number_ % 500) == 0) {
+                std::cout << "+++ Event [" << event_number_ << "] skip" << std::endl;
+            }
+            event_number_++;
+            return true;
+        }
+    }
     return false;
 }
 
