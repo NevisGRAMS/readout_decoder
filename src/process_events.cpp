@@ -151,20 +151,17 @@ bool ProcessEvents::GetEvent() {
         }
         if (decoder::Decoder::IsEventEnd(word_32)) {
             if ((event_number_ % 500) == 0) std::cout << "+++ Event [" << event_number_ << "]" << std::endl;
-            // The last FEM in the event has no trailing FEM header to
-            // trigger the check, so verify its ADC word count and
-            // checksum here.
-            CheckFemAdcCount();
-            CheckFemChecksum();
-            // Run all per-event data-format checks here, BEFORE FillFemDict()
-            // moves the per-FEM vectors into event_struct_. Each check sets
-            // its own bit(s) in error_bitword_ on failure.
-            // Comment out an individual call below to skip that check
-            // (e.g. for timing measurements).
+            // Payload-dependent checks are invalid when ADC/ROI were skipped.
+            if (decode_payload_) {
+                CheckFemAdcCount();
+                CheckFemChecksum();
+            }
             CheckExpectedFems();
             CheckTrigAndEventNumber();
             CheckFrameAndSampleNumber();
-            CheckChannelCounts();
+            if (decode_payload_) {
+                CheckChannelCounts();
+            }
             CheckEventNumberGap();
             FillFemDict();
             event_number_++;
@@ -174,21 +171,20 @@ bool ProcessEvents::GetEvent() {
         if (decoder::Decoder::IsHeaderWord(word_32)) {
             // returns true when the last FEM header word is reached, so set the FEM data
             if (charge_light_decoder_->FemHeaderDecode(word_32)) {
-                // We have just decoded the 6 headers for a new FEM. The
-                // previous FEM's ADC data (if any) is now fully counted
-                // in current_fem_adc_word_count_ / current_fem_checksum_;
-                // verify both before SetFemData() pushes this new FEM's
-                // expectations onto num_adc_word_v_ / check_sum_v_.
-                CheckFemAdcCount();
-                CheckFemChecksum();
-                // Inspect the just-decoded headers (overflow/full flags
-                // and header_pack tags) before SetFemData() moves on.
+                if (decode_payload_) {
+                    CheckFemAdcCount();
+                    CheckFemChecksum();
+                }
                 CheckFemHeaders();
                 SetFemData();
                 current_fem_adc_word_count_ = 0;
                 current_fem_checksum_       = 0;
                 last_payload_word_          = 0;
             }
+            continue;
+        }
+
+        if (!decode_payload_) {
             continue;
         }
 

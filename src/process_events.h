@@ -120,6 +120,11 @@ public:
     void ChargeRoi(uint16_t channel, const std::vector<uint16_t> &charge_words);
     void UseEventStride(const bool use_event_stride) { use_event_stride_ = use_event_stride; }
     void SetEventStride(const size_t event_stride) { event_stride_ = event_stride == 0 ? 1 : event_stride; }
+    // Headers + EventStart/End only: skip ADC/ROI unpack. Used by auto L_lag
+    // match (event_frame from FEM headers). LoadEventsForFullEvent must leave
+    // this true so the 1–3 payload events are fully decoded.
+    void SetDecodePayload(const bool decode_payload) { decode_payload_ = decode_payload; }
+    bool GetDecodePayload() const { return decode_payload_; }
     EventStruct &GetEventStruct() { return event_struct_; }
     std::vector<uint32_t> GetBinaryData(size_t num_words);
     bool IsFileOpen(const std::string &file_name) { return file_name == open_file_name_; }
@@ -226,6 +231,9 @@ private:
     // and fully decodes every Nth event (event_number_ % event_stride_ == 0).
     bool use_event_stride_ = false;
     size_t event_stride_ = 1;
+    // If false, GetEvent() still walks 32-bit words to EventEnd but does not
+    // unpack ADC/ROI (and skips payload-dependent error checks).
+    bool decode_payload_ = true;
 
     std::unique_ptr<decoder::Decoder> charge_light_decoder_;
     FILE *data_file_{};
