@@ -32,29 +32,7 @@ int main(int argc, char *argv[]) {
     // slots come from the run configuration (matched against the first
     // FEM header of pGRAMS_bin_441_0.dat); update for other runs.
     events.SetExpectedSlots({13, 14, 15, light_slot});
-
-    // L-FEM vs Q-FEM offsets (observed in pGRAMS_bin_441_0.dat).
-    //   event_number : fixed offset (L = Q - 1, no jitter)
-    //   event_frame# : fixed offset (L = Q + 1, no jitter)
-    // SetLightEventFrameOffsetRange(lo, hi) is also available if a future
-    // run needs to tolerate L_event_frame# landing anywhere inside the
-    // Q-FEM readout window.
     events.SetLightEventNumberOffset(-1);
-    events.SetLightEventFrameOffset(+1);
-
-    // trig_sample# circular-distance tolerance (in 2 MHz samples).
-    //   0   -> strict equality (default; current pGRAMS hardware shows
-    //          bit-exact L vs Q for every non-stuck event)
-    //   4   -> ~±2 us, useful if a future setup has measurable per-FEM
-    //          trigger-input latency
-    constexpr uint32_t kTrigSampleTolerance = 0;
-    events.SetTrigSampleTolerance(kTrigSampleTolerance);
-
-    // false (default): run all L-vs-Q FEM-header comparisons. This
-    // exposes the known L-FEM "stuck-event" anomaly in light-trigger
-    // runs (~14% of events in pGRAMS_bin_441_0.dat). Set to true to
-    // restrict to Q-FEM internal consistency only -- useful for
-    // monitoring clean Q-FEM behaviour without L-FEM noise.
     events.SetCompareQFemsOnly(false);
 
     events.OpenFile(filename);
@@ -62,6 +40,21 @@ int main(int argc, char *argv[]) {
     // Sweep the requested number of events, count how many trip each error
     // bit, and print a per-bit summary at the end. Also dump details for
     // the first few failing events so we can see what is mismatching.
+    const char* kBitNames[32] = {
+        "missing_fem", "wrong_slot", "bad_header_tag",
+        "qfem_event_num_mismatch", "lfem_event_num_mismatch",
+        "qfem_frame_num_mismatch", "lfem_frame_num_mismatch",
+        "qfem_trigger_num_mismatch", "lfem_trigger_num_mismatch",
+        "qfem_sample_num_mismatch", "lfem_sample_num_mismatch",
+        "fem_status_warning", nullptr, nullptr, nullptr, nullptr,
+        "qfem_adc_count_mismatch", "lfem_adc_count_mismatch",
+        "qfem_checksum_mismatch", "lfem_checksum_mismatch",
+        "qfem_missing_channels", "lfem_wrong_channels",
+        "qfem_untypical_adc_count", "lfem_untypical_adc_count",
+        "lfem_roi_inconsistent", "qfem_stuck_channel",
+        nullptr, nullptr, nullptr, nullptr, nullptr,
+        "event_number_gap"
+    };
     std::array<size_t, 32> bit_counts{};
     size_t n_processed = 0;
     size_t n_with_errors = 0;
@@ -100,7 +93,9 @@ int main(int argc, char *argv[]) {
     std::cout << "Per-bit counts (bit -> count):\n";
     for (uint32_t bit = 0; bit < 32; bit++) {
         if (bit_counts[bit] == 0) continue;
-        std::cout << "  bit " << (bit + 1) << " : " << bit_counts[bit] << "\n";
+        std::cout << "  bit " << (bit + 1);
+        if (kBitNames[bit]) std::cout << "-" << kBitNames[bit];
+        std::cout << " : " << bit_counts[bit] << "\n";
     }
 
     return 0;

@@ -10,6 +10,7 @@
 #include <iostream>
 #include <memory>
 #include <vector>
+#include <array>
 
 #ifdef USE_PYBIND11
     #include "process_events_py.h"
@@ -65,40 +66,40 @@ struct EventStruct {
 
 class ProcessEvents {
 public:
-    // Per-event data-format error bits. Each enumerator is the 1-based bit
-    // position inside `error_bitword_`. The bitword is cleared at the start
-    // of every GetEvent() call, so it reflects the status of the most
-    // recently decoded event.
-    //
-    // LBW 0x4001 always carries OR (`error_bit_word`). Per-bit counts
-    // (`error_bit_words`) are optional (LBW_ERROR_BIT_COUNTS env; omitted when off).
-    // Full-event 0x4005 carries this event's word as `event_error_bit_word`.
-    // Enum values 1-15 are reserved for event-level / cross-FEM checks.
-    // Enum values 16-32 are reserved for decoder/word-level checks.
-    // (Matches the bit-numbering convention used by tpc_readout_monitor.h
-    //  so that this bitword can later be OR-ed into a system-wide monitor
-    //  word.)
-    //
-    // Declared as `enum class` to force qualified names everywhere
-    // (e.g. EventErrorBit::missing_fem) so it is always obvious where the
-    // identifier comes from.
+    // Per-event data-format bits. Enumerator = 1-based bit in error_bitword_
+    // (LSB = bit 1). Cleared at the start of each GetEvent().
+    // 0x4001: OR in error_bit_word, optional counts in error_bit_words.
+    // 0x4005: this event in event_error_bit_word.
     enum class EventErrorBit : uint32_t {
-        // --- event-level checks (bits 1-15) ---
-        missing_fem            = 1,  // not all expected FEMs present in event
-        wrong_slot             = 2,  // a slot outside the expected set was seen
-        event_number_mismatch  = 3,  // FEMHeader3 event_number not consistent
-        event_frame_mismatch   = 4,  // FEMHeader4 event_frame# not consistent
-        trig_frame_mismatch    = 5,  // FEMHeader6 trig_frame# low 4b not consistent
-        trig_sample_mismatch   = 6,  // FEMHeader6 trig_sample# not consistent
-        missing_channels       = 7,  // a FEM did not deliver all its channels
-        adc_count_mismatch     = 8,  // ADC word count != FEMHeader2 num_adc_words
-        fem_status_warning     = 9,  // FEMHeader1.overflow or .full asserted on any FEM
-        event_number_gap       = 10, // event_number jumped by !=1 vs previous event
-        // --- decoder/word-level checks (bits 16-32) ---
-        bad_header_tag         = 16, // any of the 11 header-tag nibbles (bits 12-15
-                                     // of each header 16b word) is not 0xF on any FEM
-        checksum_mismatch      = 17,
-        dma_timeout            = 18,
+        // 1-based (LSB = bit 1). Goal: flag events that will be hard to match
+        // offline; a lag/glitch that auto-match can still pair is OK to count.
+        // --- FEM headers ---
+        missing_fem = 1,  // expected slot absent, or a FEM's 6-word header incomplete / Header1 low-16 != 0xFFFF
+        wrong_slot = 2,   // slot not in expected set, or an expected slot appears more than once (absence is bit 1)
+        bad_header_tag = 3, // any of the 11 header nibbles != 0xF
+        qfem_event_num_mismatch = 4,  // Q-FEM FEMHeader3 e# not all equal
+        lfem_event_num_mismatch = 5,  // L[i+n].e != Q[i].e (n = auto L_lag from evt0; on fail retry n+1..)
+        qfem_frame_num_mismatch = 6,  // Q-FEM FEMHeader4 f# not all equal; f# = readout-window start, Q t# = f#+1
+        lfem_frame_num_mismatch = 7,  // L[i+n-1].f != Q[i].f
+        qfem_trigger_num_mismatch = 8, // Q-FEM t# low-4b not all equal (Header6; only 4b on the wire)
+        lfem_trigger_num_mismatch = 9, // L[i+n].t4 vs Q[i].t4 not in {0, ±8} (±8 is 4-bit nibble splice, not frame wrap)
+        qfem_sample_num_mismatch = 10, // Q-FEM FEMHeader6 s# not all equal (2 MHz, in-frame)
+        lfem_sample_num_mismatch = 11, // L[i+n].s != Q[i].s
+        fem_status_warning = 12, // FEMHeader1 overflow|full: onboard FEM buffer not drained (rate / XMIT-DMA); overflow = samples lost, full = about to drop
+        // 13-16 reserved
+        // --- ADC / ROI payload ---
+        qfem_adc_count_mismatch = 17, // Q: 16b payload words != Header2 + 1
+        lfem_adc_count_mismatch = 18, // L: 16b payload words != Header2 + 1
+        qfem_checksum_mismatch = 19,  // Q: payload checksum != Header5
+        lfem_checksum_mismatch = 20,  // L: payload checksum != Header5 (excludes closing 0xC000)
+        qfem_missing_channels = 21,   // a Q-FEM did not yield 64 channels
+        lfem_wrong_channels = 22,     // a light ROI channel id >= 36
+        qfem_untypical_adc_count = 23, // a charge channel length != 763
+        lfem_untypical_adc_count = 24, // light ROI length not in [128, 512], or two ROIs on the same channel overlap in time (nominal length is 257-260, not merged 256)
+        lfem_roi_inconsistent = 25,   // ROI frame_mod8 not in 4-frame window [L.f#, L.f#+3] (mod 8 wrap); 64 MHz start_sample not in [0, 8192)
+        qfem_stuck_channel = 26,      // a charge channel is the same ADC value for every sample (any constant)
+        // 27-31 reserved
+        event_number_gap = 32, // any slot: e# vs previous event of that slot != +1 (one-time jump; later +1 from the new value is fine)
     };
 
     explicit ProcessEvents(uint16_t light_slot, bool use_charge_roi, const std::vector<uint16_t> &channel_threshold, bool skip_beam_roi);
@@ -144,69 +145,21 @@ public:
     // called both checks are skipped.
     void SetExpectedSlots(const std::vector<uint16_t> &slots) { expected_slots_ = slots; }
 
-    // Configure the L-vs-Q offset for FEMHeader3 event_number. This is a
-    // FIXED hardware offset (the L-FEM event_number is always behind the
-    // Q-FEMs by the same amount in a given run; observed -1 in
-    // pGRAMS_bin_441_0.dat). Default -1; set to 0 if the hardware is
-    // reconfigured to tick in lockstep.
+    // Unused by lag matching; kept so callers that set -1 still compile.
     void SetLightEventNumberOffset(int32_t off) { light_event_number_offset_ = off; }
-
-    // Configure the ALLOWED RANGE for L-vs-Q FEMHeader4 event_frame#:
-    //   light_event_frame_offset_min_ <= L_event_frame# - Q_event_frame#
-    //                                  <= light_event_frame_offset_max_
-    // A range (not a single offset) is needed because the L-FEM's
-    // event_frame# can land anywhere inside the Q-FEM readout window:
-    // the Q-FEMs span ~4 frames around the trigger (pre+trigger+post),
-    // so a span of 4 distinct values is physically expected.
-    // Defaults [+1, +1] reproduce the strict single-offset behavior;
-    // call this with e.g. (-1, +2) to allow the full 4-frame window.
-    // SetLightEventFrameOffset(int) is a convenience that sets both
-    // bounds to the same value.
-    void SetLightEventFrameOffset(int32_t off) {
-        light_event_frame_offset_min_ = off;
-        light_event_frame_offset_max_ = off;
-    }
-    void SetLightEventFrameOffsetRange(int32_t lo, int32_t hi) {
-        light_event_frame_offset_min_ = lo;
-        light_event_frame_offset_max_ = hi;
-    }
-
-    // When true, every L-vs-Q FEM-header comparison is skipped
-    // (event_number, event_frame#, trig_frame#, trig_sample#); only
-    // Q-FEM internal consistency is enforced. Use this to verify that
-    // the Q-FEMs are clean while debugging known L-FEM oddities (timing
-    // drift around frame boundaries, observed "L lags by one event"
-    // anomaly, etc.). Default false (all comparisons active).
     void SetCompareQFemsOnly(bool v) { compare_q_fems_only_ = v; }
-
-    // Configure the trig_sample# CIRCULAR-distance tolerance check.
-    // The FEM trig_sample# is compared across FEMs on the
-    // [0, samples_per_frame) ring using the shorter wrap-around
-    // distance, so that e.g. (sample=255) and (sample=0) are treated as
-    // 1 sample apart -- this absorbs the frame-boundary case where one
-    // FEM crosses into the next frame and the other does not. The
-    // check fires when that circular distance exceeds
-    // trig_sample_tolerance_ samples.
-    //
-    // samples_per_frame defaults to 256 (standard TPC frame size,
-    // 2^8 samples at 2 MHz). Set to 0 to disable the trig_sample#
-    // check entirely.
-    // tolerance defaults to 0 (strict equality, since L vs Q is
-    // observed to be bit-exact in clean events). Loosen via this
-    // setter if per-FEM hardware trigger-input latency becomes
-    // significant in a future configuration.
-    void SetSamplesPerFrame(uint32_t spf)         { samples_per_frame_ = spf; }
-    void SetTrigSampleTolerance(uint32_t samples) { trig_sample_tolerance_ = samples; }
+    int GetLightLag() const { return light_lag_; }
+    void SetExpectedChargeSamples(uint32_t n) { expected_charge_samples_ = n; }
+    void SetExpectedLightRoiSamples(uint32_t n) { expected_light_roi_samples_ = n; }
 
     // Configure how many channels every Q-FEM should report per event
-    // (used by the missing_channels check). Default 64 (full TPC FEM).
+    // (qfem_missing_channels). Default 64. Set 0 to disable.
     // Set to 0 to disable the Q-FEM channel-count check.
     void SetExpectedChargeChannelsPerFem(uint16_t n) {
         expected_charge_channels_per_fem_ = n;
     }
 
-    // Configure the maximum valid L-FEM channel index. Any decoded
-    // light channel >= this value sets the missing_channels bit (the
+    // Configure the maximum valid L-FEM channel index (lfem_wrong_channels).
     // hardware has a fixed PMT count; out-of-range channel IDs almost
     // always indicate a decoding misalignment). Default 36 to match
     // the L-FEM channel count quoted in the data-format checklist.
@@ -237,7 +190,10 @@ private:
 
     std::unique_ptr<decoder::Decoder> charge_light_decoder_;
     FILE *data_file_{};
-    std::unique_ptr<uint32_t[]> file_buffer_{};
+    // mmap of the .dat (demand-paged). LBW stops after n_event so only the
+    // prefix is faulted in; we do not fread the whole file into RAM.
+    uint32_t *file_buffer_{};
+    size_t file_map_bytes_ = 0;
     std::string open_file_name_;
 
     size_t file_num_words_{};
@@ -288,76 +244,60 @@ private:
     // checks.
     std::vector<uint16_t> expected_slots_;
 
-    // Fixed offsets between L-FEM and Q-FEM header counters that are NOT
-    // trigger-synchronous (see SetLightEventNumberOffset /
-    // SetLightEventFrameOffset). Defaults match the behavior observed in
-    // pGRAMS_bin_441_0.dat.
-    int32_t light_event_number_offset_     = -1;
-    int32_t light_event_frame_offset_min_  = +1;
-    int32_t light_event_frame_offset_max_  = +1;
-
-    // If true, all L-vs-Q FEM-header comparisons are skipped (see
-    // SetCompareQFemsOnly). Default false.
+    int32_t light_event_number_offset_ = -1;
     bool compare_q_fems_only_ = false;
 
-    // trig_sample# circular-distance tolerance parameters (see
-    // SetSamplesPerFrame / SetTrigSampleTolerance). Default tolerance 0
-    // (strict equality on the [0, samples_per_frame) ring) -- in the
-    // observed pGRAMS data Q-FEM and L-FEM agree bit-exactly on
-    // trig_sample# for every event except L-stuck anomalies and the
-    // ~2/5000 boundary-jitter cases, so any nonzero diff is a real
-    // anomaly worth flagging.
-    uint32_t samples_per_frame_     = 256;
-    uint32_t trig_sample_tolerance_ = 0;
-
-    // Channel-count expectations used by the missing_channels check
-    // (see SetExpectedChargeChannelsPerFem / SetMaxLightChannel).
     uint16_t expected_charge_channels_per_fem_ = 64;
     uint16_t max_light_channel_ = 36;
+    uint32_t expected_charge_samples_ = 763;
+    uint32_t expected_light_roi_samples_ = 0; // unused; bit 24 uses 128..512
 
-    // Running count of 16-bit ADC payload words for the CURRENT FEM,
-    // used by the adc_count_mismatch check. Reset at every event start
-    // and after each FEM's headers are decoded; compared to the
-    // FEMHeader2 num_adc_words value when the next FEM's headers (or
-    // event_end) arrive.
+    static constexpr int kMaxLightLag = 8;
+    static constexpr uint32_t kLightTicksPerFrame = 8192;
+    static constexpr int kLightWindowFrames = 4;
+    static constexpr uint32_t kLightRoiSamplesMin = 128;
+    static constexpr uint32_t kLightRoiSamplesMax = 512;
+
+    struct LagStamp {
+        uint32_t q_e = 0, q_f = 0, q_t = 0, q_s = 0;
+        uint32_t l_e = 0, l_f = 0, l_t = 0, l_s = 0;
+        bool have_q = false, have_l = false, have_l_adc = false;
+    };
+    struct LagFieldMatch {
+        bool e = false, t = false, s = false, f = false, adc = false;
+        bool all() const { return e && t && s && f && adc; }
+    };
+    std::vector<LagStamp> lag_hist_{};
+    int light_lag_ = -1; // -1 = not yet auto-matched from evt0
+
     uint32_t current_fem_adc_word_count_ = 0;
-
-    // Running checksum of every 16-bit payload word for the CURRENT
-    // FEM, and the most-recently-added word (the closing channel-end
-    // marker, kept so L-FEM can exclude it). Reset alongside
-    // current_fem_adc_word_count_; consumed by CheckFemChecksum.
     uint32_t current_fem_checksum_ = 0;
     uint16_t last_payload_word_    = 0;
 
-    // Helper: set the bit corresponding to `b` in error_bitword_. The
-    // enumerator value is the 1-based bit position (so bit (b-1) is set).
     void SetErrorBit(EventErrorBit b) {
-        error_bitword_ |= (1u << (static_cast<uint32_t>(b) - 1u)); // set bit b-1 to 1 (b in [1, 32])
+        error_bitword_ |= (1u << (static_cast<uint32_t>(b) - 1u));
     }
 
-    // --- data-format check helpers ---
-    // Each helper sets the appropriate bit(s) in error_bitword_. The first
-    // five operate on the whole event and run at event_end from GetEvent().
-    // CheckFemHeaders runs every time a new FEM's 6 headers have just been
-    // decoded (it inspects the current FEMHeader1..6 state) and sets both
-    // fem_status_warning AND bad_header_tag.
-    // CheckFemAdcCount runs at every FEM boundary AND at event_end (it
-    // verifies the FEM whose ADC payload just ended). See implementations
-    // for details.
-    void CheckExpectedFems();         // -> missing_fem, wrong_slot
-    void CheckTrigAndEventNumber();   // -> event_number_mismatch, trig_frame_mismatch
-    void CheckFrameAndSampleNumber(); // -> event_frame_mismatch, trig_sample_mismatch
-    void CheckChannelCounts();        // -> missing_channels
-    void CheckEventNumberGap();       // -> event_number_gap
-    void CheckFemHeaders();           // -> fem_status_warning, bad_header_tag
-    void CheckFemAdcCount();          // -> adc_count_mismatch
-    void CheckFemChecksum();          // -> checksum_mismatch
+    static int SignedLow4Delta(uint32_t a, uint32_t b);
 
-    // Q-FEM event_number observed at the end of the previous event, used
-    // by CheckEventNumberGap to detect dropped events. -1 means "no
-    // previous event yet" (first event of the file or just after
-    // RestartFile()) and disables the gap check for this event.
-    int64_t prev_q_event_number_ = -1; // operates on a single FEM at a time
+    void CheckExpectedFems();       // 1, 2
+    void CheckHeaderCounters();     // 4, 6, 8, 10 (Q-Q only)
+    void CheckChannelCounts();      // 21, 22
+    void CheckUntypicalAdcCounts(); // 23, 24
+    void CheckLightRoiInconsistent(); // 25
+    void CheckStuckChargeChannels();  // 26
+    void CheckEventNumberGap();     // 32
+    void CheckFemHeaders();         // 1 (0xFFFF), 3, 12
+    void CheckFemAdcCount();        // 17, 18
+    void CheckFemChecksum();        // 19, 20
+    LagStamp SnapshotLagStamp() const;
+    LagFieldMatch MatchLagPair(size_t q_idx, int n) const;
+    void ResolveLightLag();
+    void CheckLaggedLightCounters(); // 5, 7, 9, 11
+    void UnmapFileBuffer();
+
+    // Per-slot previous FEMHeader3 e#. -1 = first time this slot is seen.
+    std::array<int64_t, 32> prev_event_number_by_slot_{};
 
 };
 

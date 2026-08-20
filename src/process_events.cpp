@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <sys/mman.h>
 
 
 ProcessEvents::ProcessEvents(const uint16_t light_slot,
@@ -20,6 +21,7 @@ ProcessEvents::ProcessEvents(const uint16_t light_slot,
     charge_light_decoder_ = std::make_unique<decoder::Decoder>();
     channel_full_waveform_.reserve(num_light_channels_);
     channel_full_axis_.reserve(num_light_channels_);
+    prev_event_number_by_slot_.fill(-1);
 }
 
 ProcessEvents::~ProcessEvents() {
@@ -27,17 +29,28 @@ ProcessEvents::~ProcessEvents() {
     charge_light_decoder_.reset(nullptr);
 }
 
+void ProcessEvents::UnmapFileBuffer() {
+    if (file_buffer_ != nullptr && file_map_bytes_ > 0) {
+        munmap(file_buffer_, file_map_bytes_);
+    }
+    file_buffer_ = nullptr;
+    file_map_bytes_ = 0;
+}
+
 void ProcessEvents::CloseFile() {
     word_idx_ = 0;
     event_number_ = 0;
     binary_32b_word_counter_ = 0;
+    UnmapFileBuffer();
     if (data_file_) {
         std::cout << "Closing data file!" << std::endl;
-        open_file_name_ = "";
-        file_buffer_.reset(nullptr);
         fclose(data_file_);
         data_file_ = nullptr;
     }
+    open_file_name_ = "";
+    prev_event_number_by_slot_.fill(-1);
+    lag_hist_.clear();
+    light_lag_ = -1;
 }
 
 bool ProcessEvents::OpenFile(const std::string &file_name) {
@@ -60,21 +73,28 @@ bool ProcessEvents::OpenFile(const std::string &file_name) {
     fseek(data_file_, 0, 2);
     const long fileSize = ftell(data_file_);
     fseek(data_file_, lCurPos, 0);
-    file_num_words_ = fileSize / sizeof(uint32_t);
+    file_num_words_ = static_cast<size_t>(fileSize) / sizeof(uint32_t);
     std::cout << "File size: " << fileSize << std::endl;
 
-    // allocate space in the buffer for the whole file
-
-    file_buffer_ = std::make_unique<uint32_t[]>(file_num_words_);
-    std::cout << "Allocated file buffer.." << std::endl;
-
-    fread(file_buffer_.get(), fileSize, 1, data_file_);
-    if (ferror(data_file_)) {
-        std::cerr << "Error reading file: " << file_name << std::endl;
-        std::cerr << "Error code: [" << errno << "]" << std::endl;
-        return false;
+    // Demand-page the file. GetEvent/SkipOneEvent only fault pages they
+    // walk, so LBW n_event does not pull the unread tail into RAM.
+    file_map_bytes_ = static_cast<size_t>(fileSize);
+    if (file_map_bytes_ == 0) {
+        file_buffer_ = nullptr;
+    } else {
+        void *mapped = mmap(nullptr, file_map_bytes_, PROT_READ, MAP_PRIVATE,
+                            fileno(data_file_), 0);
+        if (mapped == MAP_FAILED) {
+            std::cerr << "mmap failed for " << file_name
+                      << " errno=[" << errno << "]" << std::endl;
+            fclose(data_file_);
+            data_file_ = nullptr;
+            file_map_bytes_ = 0;
+            return false;
+        }
+        file_buffer_ = static_cast<uint32_t *>(mapped);
     }
-    std::cout << "Read file.." << std::endl;
+    std::cout << "Mapped file.." << std::endl;
     open_file_name_ = file_name;
     return true;
 }
@@ -85,15 +105,14 @@ void ProcessEvents::RestartFile() {
     word_idx_ = 0;
     event_number_ = 0;
     binary_32b_word_counter_ = 0;
-    // The next GetEvent() call will be the first of a fresh pass; disable
-    // the gap check for it (otherwise it would compare against a stale
-    // value from the previous pass).
-    prev_q_event_number_ = -1;
+    prev_event_number_by_slot_.fill(-1);
+    lag_hist_.clear();
+    light_lag_ = -1;
 }
 
 std::vector<uint32_t> ProcessEvents::GetBinaryData(size_t num_words) {
 
-    if (data_file_ == nullptr) { // Do nothing if file is not open
+    if (file_buffer_ == nullptr) {
         return {};
     }
     // If requesting more than the remaining file data, only return the remaining words
@@ -113,6 +132,9 @@ std::vector<uint32_t> ProcessEvents::GetBinaryData(size_t num_words) {
 
 bool ProcessEvents::GetEvent() {
 
+    if (file_buffer_ == nullptr) {
+        return false;
+    }
     bool read_charge_channel = false;
     bool read_light_channel = false;
     bool light_word_header_done = false;
@@ -152,17 +174,24 @@ bool ProcessEvents::GetEvent() {
         if (decoder::Decoder::IsEventEnd(word_32)) {
             if ((event_number_ % 500) == 0) std::cout << "+++ Event [" << event_number_ << "]" << std::endl;
             // Payload-dependent checks are invalid when ADC/ROI were skipped.
+            if (charge_light_decoder_->HeaderWord != 0) {
+                SetErrorBit(EventErrorBit::missing_fem);
+            }
             if (decode_payload_) {
                 CheckFemAdcCount();
                 CheckFemChecksum();
             }
             CheckExpectedFems();
-            CheckTrigAndEventNumber();
-            CheckFrameAndSampleNumber();
+            CheckHeaderCounters();
             if (decode_payload_) {
                 CheckChannelCounts();
+                CheckUntypicalAdcCounts();
+                CheckLightRoiInconsistent();
+                CheckStuckChargeChannels();
             }
             CheckEventNumberGap();
+            lag_hist_.push_back(SnapshotLagStamp());
+            CheckLaggedLightCounters();
             FillFemDict();
             event_number_++;
             return true;
@@ -384,62 +413,45 @@ void ProcessEvents::ChargeRoi(const uint16_t channel, const std::vector<uint16_t
     }
 }
 
-// Check that the event contains exactly the set of FEM slots configured
-// via SetExpectedSlots(). Sets:
-//   - missing_fem  if any expected slot does not appear exactly once
-//                  (absent OR duplicated).
-//   - wrong_slot   if any decoded slot is not in the expected set.
-// Skipped (both sub-checks) when no expected slots have been configured.
+int ProcessEvents::SignedLow4Delta(uint32_t a, uint32_t b) {
+    int d = static_cast<int>(a & 0xF) - static_cast<int>(b & 0xF);
+    if (d > 8) d -= 16;
+    if (d < -8) d += 16;
+    return d;
+}
+
 void ProcessEvents::CheckExpectedFems() {
     if (expected_slots_.empty()) return;
 
-    // Count occurrences of each decoded slot. Slot numbers are 5 bits in
-    // hardware (FEMHeader1.slot_number), so a fixed-size 32-entry table is
-    // both sufficient and faster than std::map for this hot path.
     std::array<uint8_t, 32> slot_count{};
     for (const uint16_t slot : slot_number_v_) {
         if (slot < slot_count.size()) {
             slot_count[slot]++;
         } else {
-            // Slot number out of representable range -> definitely wrong.
             SetErrorBit(EventErrorBit::wrong_slot);
         }
     }
 
     for (const uint16_t slot : expected_slots_) {
-        if (slot >= slot_count.size() || slot_count[slot] != 1) {
+        if (slot >= slot_count.size() || slot_count[slot] == 0) {
             SetErrorBit(EventErrorBit::missing_fem);
             break;
         }
     }
 
-    // Any decoded slot not in the expected set is a wrong_slot error.
     for (size_t slot = 0; slot < slot_count.size(); ++slot) {
         if (slot_count[slot] == 0) continue;
         const bool expected = std::find(expected_slots_.begin(),
                                         expected_slots_.end(),
                                         static_cast<uint16_t>(slot))
                               != expected_slots_.end();
-        if (!expected) {
+        if (!expected || slot_count[slot] > 1) {
             SetErrorBit(EventErrorBit::wrong_slot);
             break;
         }
     }
 }
 
-// Walk the per-FEM vectors in parallel and pull out:
-//   - q_value_out / have_q_out  : the value reported by the Q-FEMs (after
-//                                 applying `transform`), and whether
-//                                 any Q-FEM was seen at all.
-//   - l_value_out / have_l_out  : the value reported by the L-FEM, and
-//                                 whether it was seen.
-//   - q_mismatch_out            : true if two or more Q-FEMs reported
-//                                 different values (after transform).
-// `transform` is applied to each raw value before comparison (used to
-// strip the reconstructed upper bits of trig_frame#, for example).
-//
-// Private helper -- avoids copy-pasting the same loop across the four
-// per-field header checks below.
 template <typename T, typename F>
 static void find_q_and_l(const std::vector<uint16_t> &slots,
                          const std::vector<T> &values,
@@ -465,146 +477,45 @@ static void find_q_and_l(const std::vector<uint16_t> &slots,
     }
 }
 
-// Check event_number (FEMHeader3) and trig_frame# (FEMHeader6 low 4b):
-// Q-FEMs must all agree, and the L-FEM must additionally satisfy the
-// configured offset / equality (unless compare_q_fems_only_ is set, in
-// which case the L-FEM is excluded). Each field sets its own bit on
-// failure (event_number_mismatch / trig_frame_mismatch).
-void ProcessEvents::CheckTrigAndEventNumber() {
-    if (slot_number_v_.size() < 2) return;
+void ProcessEvents::CheckHeaderCounters() {
+    if (slot_number_v_.empty()) return;
     const auto identity = [](uint32_t v) { return v; };
+    const auto low4 = [](uint32_t v) -> uint32_t { return v & 0xF; };
 
-    // --- event_number (FEMHeader3) ---
     {
         uint32_t q_val = 0, l_val = 0;
         bool have_q = false, have_l = false, q_mismatch = false;
         find_q_and_l(slot_number_v_, event_number_v_, light_slot_,
                      identity, q_val, have_q, l_val, have_l, q_mismatch);
-        if (q_mismatch) {
-            SetErrorBit(EventErrorBit::event_number_mismatch);
-        }
-        if (have_q && have_l && !compare_q_fems_only_) {
-            const int64_t expected = static_cast<int64_t>(q_val)
-                                     + light_event_number_offset_;
-            if (static_cast<int64_t>(l_val) != expected) {
-                SetErrorBit(EventErrorBit::event_number_mismatch);
-            }
-        }
+        if (q_mismatch) SetErrorBit(EventErrorBit::qfem_event_num_mismatch);
     }
 
-    // --- trig_frame# (FEMHeader6, low 4 bits) ---
-    // Hardware stores only the low 4 bits in FEMHeader6; the upper bits
-    // of our reconstructed value come from event_frame#, which legitimately
-    // differs between L and Q. So compare only the low 4 bits. No offset
-    // applies -- all FEMs latch the same physical trigger, so the low 4
-    // bits should match. Disagreement is expected in two cases:
-    //   (1) boundary jitter: trigger lands near a 16-frame boundary and
-    //       L vs Q happen to fall on opposite sides;
-    //   (2) the L-FEM "stuck-event" anomaly (low 4 bits then stale).
-    {
-        const auto low4 = [](uint32_t v) -> uint32_t { return v & 0xF; };
-        uint32_t q_val = 0, l_val = 0;
-        bool have_q = false, have_l = false, q_mismatch = false;
-        find_q_and_l(slot_number_v_, trigger_frame_number_v_, light_slot_,
-                     low4, q_val, have_q, l_val, have_l, q_mismatch);
-        if (q_mismatch) {
-            SetErrorBit(EventErrorBit::trig_frame_mismatch);
-        }
-        if (have_q && have_l && !compare_q_fems_only_) {
-            if (l_val != q_val) {
-                SetErrorBit(EventErrorBit::trig_frame_mismatch);
-            }
-        }
-    }
-}
-
-// Check event_frame# (FEMHeader4) and trig_sample# (FEMHeader6).
-// event_frame# uses a strict L-vs-Q offset range; trig_sample# uses a
-// circular-distance tolerance to absorb the frame-boundary case where
-// one FEM crosses into the next frame and the other does not. Each
-// field sets its own bit on failure (event_frame_mismatch /
-// trig_sample_mismatch).
-void ProcessEvents::CheckFrameAndSampleNumber() {
-    if (slot_number_v_.size() < 2) return;
-    const auto identity = [](uint32_t v) { return v; };
-
-    // --- event_frame# (FEMHeader4) ---
-    // Q-FEMs must agree exactly. The L-FEM is allowed within the
-    // configured range [light_event_frame_offset_min_,
-    // light_event_frame_offset_max_]; SetLightEventFrameOffsetRange()
-    // widens it to cover the full Q-FEM readout window when needed.
-    // Deviations outside the range flag a real anomaly such as the
-    // L-FEM "stuck-event" lag (the L value carries over from a previous
-    // event, drifting hundreds of frames from Q).
     {
         uint32_t q_val = 0, l_val = 0;
         bool have_q = false, have_l = false, q_mismatch = false;
         find_q_and_l(slot_number_v_, event_frame_number_v_, light_slot_,
                      identity, q_val, have_q, l_val, have_l, q_mismatch);
-        if (q_mismatch) {
-            SetErrorBit(EventErrorBit::event_frame_mismatch);
-        }
-        if (have_q && have_l && !compare_q_fems_only_) {
-            const int64_t diff = static_cast<int64_t>(l_val)
-                                 - static_cast<int64_t>(q_val);
-            if (diff < light_event_frame_offset_min_ ||
-                diff > light_event_frame_offset_max_) {
-                SetErrorBit(EventErrorBit::event_frame_mismatch);
-            }
-        }
+        if (q_mismatch) SetErrorBit(EventErrorBit::qfem_frame_num_mismatch);
     }
 
-    // --- trig_sample# (FEMHeader6) ---
-    // Compare across FEMs using the CIRCULAR distance on the
-    // [0, samples_per_frame) ring:
-    //     raw_diff      = |L_sample - Q_sample|
-    //     circular_diff = min(raw_diff, samples_per_frame - raw_diff)
-    //     flag if circular_diff > trig_sample_tolerance_
-    // The circular distance treats e.g. sample=255 and sample=0 as 1
-    // sample apart, removing the false positive that strict arithmetic
-    // would produce when one FEM crosses into the next frame and the
-    // other does not. Independent of trig_frame# (bit 5).
-    // Skipped when samples_per_frame_ == 0.
-    if (samples_per_frame_ > 0) {
-        const auto circ_diff = [this](uint32_t a, uint32_t b) {
-            const uint32_t raw = (a > b) ? (a - b) : (b - a);
-            const uint32_t wrap = samples_per_frame_ - raw;
-            return raw < wrap ? raw : wrap;
-        };
+    {
         uint32_t q_val = 0, l_val = 0;
         bool have_q = false, have_l = false, q_mismatch = false;
-        for (size_t i = 0; i < slot_number_v_.size(); ++i) {
-            const uint32_t v = trigger_sample_v_[i];
-            if (slot_number_v_[i] == light_slot_) {
-                l_val = v;
-                have_l = true;
-            } else {
-                if (have_q && circ_diff(v, q_val) > trig_sample_tolerance_) {
-                    q_mismatch = true;
-                }
-                q_val = v;
-                have_q = true;
-            }
-        }
-        if (q_mismatch) {
-            SetErrorBit(EventErrorBit::trig_sample_mismatch);
-        }
-        if (have_q && have_l && !compare_q_fems_only_) {
-            if (circ_diff(l_val, q_val) > trig_sample_tolerance_) {
-                SetErrorBit(EventErrorBit::trig_sample_mismatch);
-            }
-        }
+        find_q_and_l(slot_number_v_, trigger_frame_number_v_, light_slot_,
+                     low4, q_val, have_q, l_val, have_l, q_mismatch);
+        if (q_mismatch) SetErrorBit(EventErrorBit::qfem_trigger_num_mismatch);
+    }
+
+    {
+        uint32_t q_val = 0, l_val = 0;
+        bool have_q = false, have_l = false, q_mismatch = false;
+        find_q_and_l(slot_number_v_, trigger_sample_v_, light_slot_,
+                     identity, q_val, have_q, l_val, have_l, q_mismatch);
+        if (q_mismatch) SetErrorBit(EventErrorBit::qfem_sample_num_mismatch);
     }
 }
 
-// Check the number of charge channels seen against the expected per-FEM
-// count, and verify that any L-FEM channel IDs are within the configured
-// valid range. Skipped fields (expected count == 0) are no-ops, allowing
-// individual sub-checks to be disabled from the caller.
 void ProcessEvents::CheckChannelCounts() {
-    // Q-FEM charge channel count. Channels are decoded in groups of 64
-    // per Q-FEM (one per ChargeChannelEnd marker), so the expected total
-    // is num_q_fems * expected_charge_channels_per_fem_.
     if (expected_charge_channels_per_fem_ > 0) {
         size_t num_q_fems = 0;
         for (const uint16_t slot : slot_number_v_) {
@@ -612,77 +523,225 @@ void ProcessEvents::CheckChannelCounts() {
         }
         const size_t expected = num_q_fems * expected_charge_channels_per_fem_;
         if (charge_channel_.size() != expected) {
-            SetErrorBit(EventErrorBit::missing_channels);
+            SetErrorBit(EventErrorBit::qfem_missing_channels);
         }
     }
 
-    // L-FEM channel-ID range. We do NOT require any specific number of
-    // ROIs (the L-FEM is in ROI mode, so the count varies per event),
-    // but every channel ID that appears must be < max_light_channel_.
     if (max_light_channel_ > 0) {
         for (const uint16_t ch : light_channel_) {
             if (ch >= max_light_channel_) {
-                SetErrorBit(EventErrorBit::missing_channels);
+                SetErrorBit(EventErrorBit::lfem_wrong_channels);
                 break;
             }
         }
     }
 }
 
-// Cross-event check: the FEM-reported event_number must increase by
-// exactly 1 between consecutive events. A larger gap means the firmware
-// dropped one or more events before they reached the readout, which is
-// invisible to all the per-event checks above. Note that GetEvent()
-// returns every event regardless of use_event_stride_ (that flag only
-// suppresses payload processing within an event), so the expected step
-// is always +1.
-//
-// Implementation notes:
-//   - The previous event_number is stored in prev_q_event_number_ (-1
-//     before the first event of a pass / after RestartFile()).
-//   - We always sample a Q-FEM (not the L-FEM), because the L-FEM has a
-//     configured offset relative to the Q-FEMs which would muddy the
-//     comparison.
-//   - If no Q-FEM is present this event we leave prev_q_event_number_
-//     unchanged, so the next event will compare against the last
-//     known-good value rather than producing a spurious second gap.
-void ProcessEvents::CheckEventNumberGap() {
-    if (slot_number_v_.empty()) return;
-
-    int64_t q_val = 0;
-    bool have_q = false;
-    for (size_t i = 0; i < slot_number_v_.size(); ++i) {
-        if (slot_number_v_[i] != light_slot_) {
-            q_val = static_cast<int64_t>(event_number_v_[i]);
-            have_q = true;
+void ProcessEvents::CheckUntypicalAdcCounts() {
+    if (expected_charge_samples_ > 0) {
+        for (const auto &ch : charge_adc_) {
+            if (ch.size() != expected_charge_samples_) {
+                SetErrorBit(EventErrorBit::qfem_untypical_adc_count);
+                break;
+            }
+        }
+    }
+    bool zero_or_bad_len = false;
+    for (const auto &roi : light_adc_) {
+        const uint32_t n = static_cast<uint32_t>(roi.size());
+        if (n < kLightRoiSamplesMin || n > kLightRoiSamplesMax) {
+            zero_or_bad_len = true;
             break;
         }
     }
-    if (!have_q) return;
-
-    if (prev_q_event_number_ >= 0 && q_val != prev_q_event_number_ + 1) {
-        SetErrorBit(EventErrorBit::event_number_gap);
+    bool overlap = false;
+    uint32_t l_f = 0;
+    bool have_l = false;
+    for (size_t i = 0; i < slot_number_v_.size(); ++i) {
+        if (slot_number_v_[i] == light_slot_) {
+            l_f = event_frame_number_v_[i];
+            have_l = true;
+            break;
+        }
     }
-    prev_q_event_number_ = q_val;
+    struct Ival { uint16_t ch; int64_t a; int64_t b; };
+    std::vector<Ival> iv;
+    iv.reserve(light_adc_.size());
+    for (size_t i = 0; i < light_adc_.size(); ++i) {
+        const int64_t n = static_cast<int64_t>(light_adc_[i].size());
+        if (n <= 0) continue;
+        const int mod8 = static_cast<int>(light_frame_mod8_[i] & 0x7);
+        const int local = have_l
+            ? ((mod8 - static_cast<int>(l_f & 0x7) + 8) % 8)
+            : mod8;
+        const int64_t st = static_cast<int64_t>(light_sample_number_[i]);
+        const int64_t a = static_cast<int64_t>(local) * static_cast<int64_t>(kLightTicksPerFrame) + st;
+        iv.push_back({light_channel_[i], a, a + n});
+    }
+    for (size_t i = 0; i < iv.size() && !overlap; ++i) {
+        for (size_t j = i + 1; j < iv.size(); ++j) {
+            if (iv[i].ch != iv[j].ch) continue;
+            if (iv[i].a < iv[j].b && iv[j].a < iv[i].b) {
+                overlap = true;
+                break;
+            }
+        }
+    }
+    if (zero_or_bad_len || overlap) {
+        SetErrorBit(EventErrorBit::lfem_untypical_adc_count);
+    }
 }
 
-// Per-FEM inspection of the 6 headers that were just decoded into
-// charge_light_decoder_->fem_header{1..6}_t. Runs immediately after
-// FemHeaderDecode() returns true, so it sees the CURRENT (just-decoded)
-// FEM's headers -- not any cross-FEM state. Sets:
-//   - fem_status_warning  if FEMHeader1.overflow or FEMHeader1.full is
-//                         asserted (FEM-reported buffer anomaly: data
-//                         may be lost or about to be lost).
-//   - bad_header_tag      if any of the 11 "header_pack_*" 4-bit fields
-//                         that pad each header word is not 0xF. Those
-//                         high nibbles are the same 0xF tag used by
-//                         IsHeaderWord() to detect header words in the
-//                         stream, so deviation almost always means we
-//                         lost sync inside the 6-word header block.
-//                         (Note: the leading 0xF on each header word is
-//                         what made IsHeaderWord() fire in the first
-//                         place, so this check is essentially a sanity
-//                         check that the remaining 10 tags also match.)
+void ProcessEvents::CheckLightRoiInconsistent() {
+    // ROI frame_mod8 is 3 bits. Unfolded onto this event's L-FEM f# (Header4,
+    // readout-window start): local = (frame_mod8 - (f# & 7) + 8) % 8.
+    // Light window is 4 frames [t#-1 .. t#+2] = [f# .. f#+3] because Q/L
+    // t# = f#+1. Frame wrap is required (mod 8); this +8 is not the t# ±8
+    // nibble splice. start_sample is the 64 MHz tick inside the ROI's own
+    // frame and must lie in [0, 8192). FEMHeader6 s# is 2 MHz and is not
+    // compared here.
+    uint32_t l_f = 0;
+    bool have_l = false;
+    for (size_t i = 0; i < slot_number_v_.size(); ++i) {
+        if (slot_number_v_[i] == light_slot_) {
+            l_f = event_frame_number_v_[i];
+            have_l = true;
+            break;
+        }
+    }
+    if (!have_l || light_adc_.empty()) return;
+
+    const int f3 = static_cast<int>(l_f & 0x7);
+    for (size_t i = 0; i < light_adc_.size(); ++i) {
+        const int mod8 = static_cast<int>(light_frame_mod8_[i] & 0x7);
+        const int local = (mod8 - f3 + 8) % 8;
+        if (local >= kLightWindowFrames) {
+            SetErrorBit(EventErrorBit::lfem_roi_inconsistent);
+            return;
+        }
+        if (static_cast<uint32_t>(light_sample_number_[i]) >= kLightTicksPerFrame) {
+            SetErrorBit(EventErrorBit::lfem_roi_inconsistent);
+            return;
+        }
+    }
+}
+
+void ProcessEvents::CheckStuckChargeChannels() {
+    for (const auto &ch : charge_adc_) {
+        if (ch.empty()) continue;
+        const uint16_t v0 = ch[0];
+        bool all_same = true;
+        for (size_t i = 1; i < ch.size(); ++i) {
+            if (ch[i] != v0) {
+                all_same = false;
+                break;
+            }
+        }
+        if (!all_same) continue;
+        SetErrorBit(EventErrorBit::qfem_stuck_channel);
+        return;
+    }
+}
+
+ProcessEvents::LagStamp ProcessEvents::SnapshotLagStamp() const {
+    LagStamp s;
+    for (size_t i = 0; i < slot_number_v_.size(); ++i) {
+        if (slot_number_v_[i] == light_slot_) {
+            s.l_e = event_number_v_[i];
+            s.l_f = event_frame_number_v_[i];
+            s.l_t = trigger_frame_number_v_[i];
+            s.l_s = trigger_sample_v_[i];
+            s.have_l = true;
+        } else if (!s.have_q) {
+            s.q_e = event_number_v_[i];
+            s.q_f = event_frame_number_v_[i];
+            s.q_t = trigger_frame_number_v_[i];
+            s.q_s = trigger_sample_v_[i];
+            s.have_q = true;
+        }
+    }
+    s.have_l_adc = decode_payload_ ? !light_adc_.empty() : true;
+    return s;
+}
+
+ProcessEvents::LagFieldMatch ProcessEvents::MatchLagPair(size_t q_idx, int n) const {
+    LagFieldMatch m;
+    if (n < 0) return m;
+    const size_t j = q_idx + static_cast<size_t>(n);
+    if (q_idx >= lag_hist_.size() || j >= lag_hist_.size()) return m;
+    const LagStamp &q = lag_hist_[q_idx];
+    const LagStamp &lh = lag_hist_[j];
+    const size_t ia = (n == 0) ? q_idx : (q_idx + static_cast<size_t>(n) - 1);
+    if (ia >= lag_hist_.size()) return m;
+    const LagStamp &la = lag_hist_[ia];
+    if (!q.have_q || !lh.have_l || !la.have_l) return m;
+    m.e = (lh.l_e == q.q_e);
+    const int dt = SignedLow4Delta(lh.l_t, q.q_t);
+    m.t = (dt == 0 || dt == 8 || dt == -8);
+    m.s = (lh.l_s == q.q_s);
+    m.f = (la.l_f == q.q_f);
+    m.adc = la.have_l_adc;
+    return m;
+}
+
+void ProcessEvents::ResolveLightLag() {
+    if (light_lag_ >= 0 || lag_hist_.size() < 2) return;
+    int found = -1;
+    const int j = static_cast<int>(lag_hist_.size()) - 1;
+    for (int n = 0; n <= j && n <= kMaxLightLag; ++n) {
+        if (MatchLagPair(0, n).all()) found = n;
+    }
+    if (found >= 0) light_lag_ = found;
+}
+
+void ProcessEvents::CheckLaggedLightCounters() {
+    if (compare_q_fems_only_) return;
+    ResolveLightLag();
+    if (light_lag_ < 0) return;
+    const int n = light_lag_;
+    const int j = static_cast<int>(lag_hist_.size()) - 1;
+    if (j < n) return;
+    const size_t i = static_cast<size_t>(j - n);
+    const LagFieldMatch m = MatchLagPair(i, n);
+    if (m.all()) return;
+
+    // Current n failed: retry auto-match from n+1, n+2, ... First full
+    // match wins. If none match, keep n; this event (and later ones, if
+    // they also fail) flag the fields that do not pair.
+    int found = -1;
+    for (int n2 = n + 1; n2 <= kMaxLightLag && j >= n2; ++n2) {
+        if (MatchLagPair(static_cast<size_t>(j - n2), n2).all()) {
+            found = n2;
+            break;
+        }
+    }
+    if (found >= 0) {
+        light_lag_ = found;
+    }
+    if (!m.e) SetErrorBit(EventErrorBit::lfem_event_num_mismatch);
+    if (!m.f) SetErrorBit(EventErrorBit::lfem_frame_num_mismatch);
+    if (!m.t) SetErrorBit(EventErrorBit::lfem_trigger_num_mismatch);
+    if (!m.s) SetErrorBit(EventErrorBit::lfem_sample_num_mismatch);
+}
+
+void ProcessEvents::CheckEventNumberGap() {
+    // Per-slot e# vs previous event of the SAME slot. A jump fires bit 32
+    // on that event only; the next event is +1 from the new value. If four
+    // FEMs jump by the same Δ, any-slot and all-four are the same (one
+    // event). If they jump by different Δ, bit 32 still fires once, but
+    // Q-Q e# (bit 4) / lagged L-Q e# (bit 5) stay on. L lag does not skip L.e.
+    for (size_t i = 0; i < slot_number_v_.size(); ++i) {
+        const uint16_t slot = slot_number_v_[i];
+        if (slot >= prev_event_number_by_slot_.size()) continue;
+        const int64_t e = static_cast<int64_t>(event_number_v_[i]);
+        int64_t &prev = prev_event_number_by_slot_[slot];
+        if (prev >= 0 && e != prev + 1) {
+            SetErrorBit(EventErrorBit::event_number_gap);
+        }
+        prev = e;
+    }
+}
+
 void ProcessEvents::CheckFemHeaders() {
     const auto &h1 = charge_light_decoder_->fem_header1_t;
     const auto &h2 = charge_light_decoder_->fem_header2_t;
@@ -691,10 +750,12 @@ void ProcessEvents::CheckFemHeaders() {
     const auto &h5 = charge_light_decoder_->fem_header5_t;
     const auto &h6 = charge_light_decoder_->fem_header6_t;
 
+    if (h1.event_start != 0xFFFF) {
+        SetErrorBit(EventErrorBit::missing_fem);
+    }
     if (h1.overflow || h1.full) {
         SetErrorBit(EventErrorBit::fem_status_warning);
     }
-
     if (h1.header_start_1 != 0xF ||
         h2.header_pack_0  != 0xF || h2.header_pack_1 != 0xF ||
         h3.header_pack_2  != 0xF || h3.header_pack_3 != 0xF ||
@@ -705,47 +766,28 @@ void ProcessEvents::CheckFemHeaders() {
     }
 }
 
-// Verify the FEM that just finished: compare current_fem_adc_word_count_
-// (incremented per 16-bit ADC word in the GetEvent() loop) against the
-// last entry of num_adc_word_v_ (= the FEMHeader2 expectation of the FEM
-// whose payload just ended). Called both when a new FEM's headers
-// complete AND at event_end, so every FEM in the event is verified
-// exactly once.
-//
-// Skips when num_adc_word_v_ is empty (called before any FEM has been
-// seen -- nothing to check yet).
 void ProcessEvents::CheckFemAdcCount() {
     if (num_adc_word_v_.empty()) return;
-    // FEMHeader2 encodes "length minus one": empirically, across every
-    // clean event in pGRAMS_bin_441_0.dat, the actual 16-bit ADC word
-    // count for both Q-FEM and L-FEM is exactly num_adc_words + 1
-    // (equivalently, the very first channel-start marker 0x4000 of the
-    // FEM ADC stream is not included in the header field). Add the +1
-    // back here so the comparison is meaningful.
     const uint32_t expected = num_adc_word_v_.back() + 1;
-    if (current_fem_adc_word_count_ != expected) {
-        SetErrorBit(EventErrorBit::adc_count_mismatch);
+    if (current_fem_adc_word_count_ == expected) return;
+    if (slot_number_v_.back() == light_slot_) {
+        SetErrorBit(EventErrorBit::lfem_adc_count_mismatch);
+    } else {
+        SetErrorBit(EventErrorBit::qfem_adc_count_mismatch);
     }
 }
 
-// Verify the FEM that just finished: compare the running checksum
-// against FEMHeader5.checksum (pushed into check_sum_v_ on decode).
-// Same call sites as CheckFemAdcCount; skips if no FEM has finished.
-//
-// Q-FEM and L-FEM differ on whether the closing channel-end marker is
-// included in the firmware checksum (observed empirically):
-//   - Q-FEM: INCLUDES the closing 0x503F -> compare full accumulator.
-//   - L-FEM: EXCLUDES the closing 0xC000 -> subtract last_payload_word_.
-// FEMHeader5 only stores 24 bits, so the 32-bit accumulator's natural
-// overflow is harmless as long as we mask to the low 24 bits.
 void ProcessEvents::CheckFemChecksum() {
     if (check_sum_v_.empty()) return;
     const bool is_light = (slot_number_v_.back() == light_slot_);
     const uint32_t sum = is_light
                            ? (current_fem_checksum_ - last_payload_word_)
                            : current_fem_checksum_;
-    if ((sum & 0xFFFFFFu) != (check_sum_v_.back() & 0xFFFFFFu)) {
-        SetErrorBit(EventErrorBit::checksum_mismatch);
+    if ((sum & 0xFFFFFFu) == (check_sum_v_.back() & 0xFFFFFFu)) return;
+    if (is_light) {
+        SetErrorBit(EventErrorBit::lfem_checksum_mismatch);
+    } else {
+        SetErrorBit(EventErrorBit::qfem_checksum_mismatch);
     }
 }
 
